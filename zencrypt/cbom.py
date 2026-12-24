@@ -128,14 +128,28 @@ def _is_binary_file(path: Path) -> bool:
 
 
 def _scan_binary_symbols(path: Path) -> list[dict[str, Any]]:
-    """Extract exported/imported symbols via `nm` and match cryptographic primitives."""
+    """Extract exported/imported symbols via `nm` (stripping Mach-O leading '_') plus exact PQC provider strings."""
     res = subprocess.run(["nm", "-g", str(path)], capture_output=True, text=True)
     if res.returncode != 0:
         res = subprocess.run(["nm", str(path)], capture_output=True, text=True)
-    text = res.stdout or ""
+    # Strip leading Mach-O underscore from each symbol token so \b word boundaries work uniformly on macOS & Linux
+    sym_tokens: list[str] = []
+    for ln in (res.stdout or "").splitlines():
+        parts = ln.split()
+        if parts:
+            sym_tokens.append(parts[-1].lstrip("_"))
+    sym_text = "\n".join(sym_tokens)
+
+    # Also extract exact provider algorithm registry strings (e.g. OpenSSL 3.5+ ML-KEM-1024 / ML-DSA-87 providers)
+    str_res = subprocess.run(["strings", "-n", "6", str(path)], capture_output=True, text=True)
+    exact_strings = {ln.strip() for ln in (str_res.stdout or "").splitlines() if 6 <= len(ln.strip()) <= 48}
+    provider_text = "\n".join(sorted(exact_strings))
+
     findings: list[dict[str, Any]] = []
     for rule in CRYPTO_RULES:
-        matches = sorted(set(rule.symbol_re.findall(text)))
+        m_sym = set(rule.symbol_re.findall(sym_text))
+        m_prov = set(rule.source_re.findall(provider_text)) if rule.primitive in ("kem", "signature") else set()
+        matches = sorted(m_sym | m_prov)
         if matches:
             findings.append(
                 {

@@ -89,6 +89,17 @@ class TestCBOMAndDossier(unittest.TestCase):
             self.assertIn("CNSA 2.0", html_doc)
             self.assertIn("ML-KEM-1024", html_doc)
 
+    def test_cbom_real_compiled_binary(self) -> None:
+        lib = Path("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+        if not lib.exists():
+            self.skipTest("Homebrew OpenSSL libcrypto.3.dylib not present")
+        res = scan_target_cbom(lib)
+        algos = {a["algorithm"] for a in res["assets"]}
+        self.assertIn("ML-KEM-1024", algos)
+        self.assertIn("ML-DSA-87", algos)
+        self.assertIn("RSA", algos)
+        self.assertIn("AES-256", algos)
+
 
 class TestTLSProbe(unittest.TestCase):
     def test_live_cnsa2_selftest(self) -> None:
