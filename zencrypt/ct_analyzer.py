@@ -1361,6 +1361,50 @@ def scan_binary_symbol(
     return analyze_function(symbol, insns, arch, spec)
 
 
+_AUTO_PQC_INCLUDE_RE = re.compile(
+    r"(?:ml_?(?:kem|dsa).*?(?:decompose|make_hint|poly_ntt|poly_invntt|poly_reduce|poly_caddq|poly_csubq|"
+    r"poly_compress|poly_tomsg|poly_frommsg|poly_tomont|mod_sub|mod_add|csubq|caddq)|"
+    r"constant_time_(?:lt|ge|eq|is_zero|select|conditional_mem)|"
+    r"^_?(?:decap|CRYPTO_memcmp)$)",
+    re.I,
+)
+_AUTO_PQC_EXCLUDE_RE = re.compile(
+    r"(?:use_hint|verify|vartime|test|selftest|self_test|print|dump|new|free|dup|asn1|der|pem|evp_|oqs_sig_.*verify)",
+    re.I,
+)
+
+
+def discover_pqc_binary_symbols(binary_path: Path, *, limit: int = 20) -> list[tuple[str, SecretSpec]]:
+    """Auto-discover defined secret-path PQC & constant-time text symbols via `nm`."""
+    res = subprocess.run(["nm", str(binary_path)], capture_output=True, text=True)
+    if res.returncode != 0:
+        return []
+    found: list[tuple[str, SecretSpec]] = []
+    seen: set[str] = set()
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        sym_type, sym = parts[-2], parts[-1]
+        if sym_type not in ("T", "t") or sym in seen:
+            continue
+        clean = sym.lstrip("_")
+        if not _AUTO_PQC_INCLUDE_RE.search(clean) or _AUTO_PQC_EXCLUDE_RE.search(clean):
+            continue
+        seen.add(sym)
+        low = clean.lower()
+        if any(k in low for k in ("poly_", "memcmp", "conditional_mem", "decap")):
+            spec = SecretSpec(secret_deref_args=frozenset({0, 1}))
+        elif "decompose" in low or "make_hint" in low:
+            spec = SecretSpec(secret_args=frozenset({0, 1}), secret_deref_args=frozenset({0}))
+        else:
+            spec = SecretSpec(secret_args=frozenset({0, 1}))
+        found.append((sym, spec))
+        if len(found) >= limit:
+            break
+    return found
+
+
 # =============================================================================
 # CLI
 # =============================================================================

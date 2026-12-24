@@ -100,6 +100,28 @@ class TestCBOMAndDossier(unittest.TestCase):
         self.assertIn("RSA", algos)
         self.assertIn("AES-256", algos)
 
+    def test_auto_pqc_and_turnkey_scan_dossier(self) -> None:
+        lib = Path("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+        if not lib.exists():
+            self.skipTest("Homebrew OpenSSL libcrypto.3.dylib not present")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            out_html = d / "dossier.html"
+            cdx_p = d / "cbom.cdx.json"
+            sarif_p = d / "ct.sarif"
+            rc = cli_main([
+                "scan", "--target", str(lib), "--auto-pqc", "--limit", "6",
+                "--org-name", "OpenSSL AutoScan",
+                "--cyclonedx", str(cdx_p), "--sarif", str(sarif_p),
+                "--out", str(out_html),
+            ])
+            self.assertEqual(rc, 0)
+            html_txt = out_html.read_text(encoding="utf-8")
+            self.assertIn("prefers-color-scheme: dark", html_txt)
+            self.assertIn("ML-KEM-1024", html_txt)
+            self.assertEqual(json.loads(cdx_p.read_text(encoding="utf-8"))["specVersion"], "1.7")
+            self.assertEqual(json.loads(sarif_p.read_text(encoding="utf-8"))["version"], "2.1.0")
+
 
 class TestTLSProbe(unittest.TestCase):
     def test_live_cnsa2_selftest(self) -> None:

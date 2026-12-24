@@ -18,6 +18,7 @@ from zencrypt.ct_analyzer import (
     SecretSpec,
     analyze_function,
     compile_to_asm,
+    discover_pqc_binary_symbols,
     parse_functions_from_asm,
     scan_binary_symbol,
 )
@@ -84,9 +85,26 @@ def cmd_ct(args: argparse.Namespace) -> int:
             for ar in batch:
                 uri_map[ar.symbol] = entry["file"]
             results.extend(batch)
+    elif args.auto_pqc:
+        if not args.target:
+            print("zencrypt ct --auto-pqc: pass <binary-path>", file=sys.stderr)
+            return 2
+        t_path = Path(args.target)
+        if not t_path.exists():
+            print(f"zencrypt ct: file not found: {t_path}", file=sys.stderr)
+            return 2
+        archs = [a.strip() for a in args.arch.split(",") if a.strip()]
+        discovered = discover_pqc_binary_symbols(t_path, limit=args.limit)
+        if not discovered:
+            print(f"zencrypt ct --auto-pqc: no PQC/CT text symbols discovered in {t_path}", file=sys.stderr)
+            return 2
+        for sym, spec in discovered:
+            ar = scan_binary_symbol(t_path, sym, archs[0], spec)
+            uri_map[ar.symbol] = str(t_path)
+            results.append(ar)
     else:
         if not args.target or not args.symbol:
-            print("zencrypt ct: pass <target> --symbol <sym> or --config <zencrypt.toml>", file=sys.stderr)
+            print("zencrypt ct: pass <target> --symbol <sym>, --auto-pqc, or --config <zencrypt.toml>", file=sys.stderr)
             return 2
         t_path = Path(args.target)
         if not t_path.exists():
@@ -188,6 +206,74 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_scan(args: argparse.Namespace) -> int:
+    """Turnkey CNSA 2.0 Readiness Assessment: CBOM + CT + Live TLS -> HTML Dossier (+ SARIF/CycloneDX)."""
+    ct_results: list[AnalysisResult] = []
+    uri_map: dict[str, str] = {}
+    cbom_res: dict[str, Any] | None = None
+    tls_reports: list[dict[str, Any]] = []
+
+    if args.target:
+        t_path = Path(args.target)
+        if not t_path.exists():
+            print(f"zencrypt scan: target not found: {t_path}", file=sys.stderr)
+            return 2
+        cbom_res = scan_target_cbom(t_path)
+        if args.cyclonedx:
+            Path(args.cyclonedx).write_text(json.dumps(cbom_res["cyclonedx_1_7"], indent=2) + "\n", encoding="utf-8")
+        if args.auto_pqc and t_path.is_file():
+            for sym, spec in discover_pqc_binary_symbols(t_path, limit=args.limit):
+                ar = scan_binary_symbol(t_path, sym, args.arch, spec)
+                uri_map[ar.symbol] = str(t_path)
+                ct_results.append(ar)
+
+    if args.ct_config:
+        cfg_path = Path(args.ct_config)
+        cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        base_dir = cfg_path.parent
+        defaults = cfg.get("defaults", {})
+        def_archs = defaults.get("arch", ["arm64", "x86_64", "armv7", "i586"])
+        def_opts = defaults.get("opt", ["-O2", "-O3"])
+        def_compiler = defaults.get("compiler", "clang")
+        for entry in cfg.get("target", []):
+            t_p = (base_dir / entry["file"]).resolve()
+            extra = list(entry.get("flags", []))
+            for inc in entry.get("include_dirs", []):
+                extra.extend(["-I", str((base_dir / inc).resolve())])
+            spec = SecretSpec(
+                secret_args=frozenset(entry.get("secret_args", [])),
+                secret_deref_args=frozenset(entry.get("secret_derefs", [])),
+            )
+            batch = _run_ct_job(t_p, entry["symbol"], entry.get("arch", def_archs), entry.get("opt", def_opts), spec, entry.get("compiler", def_compiler), extra)
+            for ar in batch:
+                uri_map[ar.symbol] = entry["file"]
+            ct_results.extend(batch)
+
+    if args.sarif and ct_results:
+        Path(args.sarif).write_text(json.dumps(build_sarif(ct_results, uri_map), indent=2) + "\n", encoding="utf-8")
+
+    for ep in (args.host or []):
+        host, port = (ep.rsplit(":", 1)[0], int(ep.rsplit(":", 1)[1])) if ":" in ep else (ep, 443)
+        tls_reports.append(probe_endpoint(host, port, timeout=args.timeout))
+
+    doc = render_readiness_dossier(
+        org_name=args.org_name,
+        ct_results=[r.to_dict() for r in ct_results],
+        tls_results=tls_reports,
+        cbom_result=cbom_res,
+    )
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(doc, encoding="utf-8")
+    ct_fail = sum(1 for r in ct_results if not r.is_constant_time)
+    print(
+        f"[zencrypt scan] Wrote dossier -> {out} ({len(doc):,} B) | "
+        f"CT: {len(ct_results) - ct_fail}/{len(ct_results)} clean | "
+        f"TLS: {len(tls_reports)} probed | CBOM: {len(cbom_res['assets']) if cbom_res else 0} assets"
+    )
+    return 1 if ct_fail > 0 else 0
+
+
 def cmd_doctor(_args: argparse.Namespace) -> int:
     ossl_info = openssl_version_info(find_openssl())
     checks = {
@@ -210,6 +296,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ct = sub.add_parser("ct", help="Audit compiled binary (.o/.so/.dylib) or C source across ISAs for constant-time violations")
     p_ct.add_argument("target", nargs="?", default="", help="Path to ELF/Mach-O binary or C source file")
     p_ct.add_argument("--config", default="", help="Path to zencrypt.toml batch manifest")
+    p_ct.add_argument("--auto-pqc", action="store_true", help="Auto-discover PQC/CT symbols in a compiled ELF/Mach-O binary via nm")
+    p_ct.add_argument("--limit", type=int, default=20, help="Max symbols to audit under --auto-pqc")
     p_ct.add_argument("--symbol", default="", help="Function symbol to audit")
     p_ct.add_argument("--arch", default="arm64", help="Comma-separated ISAs: arm64,x86_64,armv7,i586")
     p_ct.add_argument("--opt", default="-O2,-O3", help="Comma-separated optimization flags")
@@ -246,6 +334,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--cbom", default="", help="Path to JSON from `zencrypt cbom --out`")
     p_rep.add_argument("--out", required=True, help="Output HTML path")
     p_rep.set_defaults(func=cmd_report)
+
+    p_scan = sub.add_parser("scan", help="Turnkey CNSA 2.0 audit: CBOM + binary CT + live TLS -> HTML dossier")
+    p_scan.add_argument("--target", default="", help="Binary, certificate, or directory to scan for CBOM (and --auto-pqc CT)")
+    p_scan.add_argument("--ct-config", default="", help="Optional zencrypt.toml manifest for cross-ISA CT verification")
+    p_scan.add_argument("--auto-pqc", action="store_true", help="Auto-audit discovered PQC/CT symbols if --target is a binary")
+    p_scan.add_argument("--arch", default="arm64", help="Target ISA for --auto-pqc binary disassembly")
+    p_scan.add_argument("--limit", type=int, default=16, help="Max auto-discovered binary symbols")
+    p_scan.add_argument("--host", action="append", help="Live TLS endpoint host[:port] (repeatable)")
+    p_scan.add_argument("--timeout", type=float, default=10.0, help="Per-host TLS probe timeout")
+    p_scan.add_argument("--org-name", default="Target Organization", help="Organization or system name for the dossier")
+    p_scan.add_argument("--sarif", default="", help="Optional OASIS SARIF 2.1.0 output path")
+    p_scan.add_argument("--cyclonedx", default="", help="Optional CycloneDX 1.7 CBOM JSON output path")
+    p_scan.add_argument("--out", required=True, help="Output HTML dossier path")
+    p_scan.set_defaults(func=cmd_scan)
 
     p_doc = sub.add_parser("doctor", help="Inspect local compiler, objdump, nm, and OpenSSL PQC capabilities")
     p_doc.set_defaults(func=cmd_doctor)
