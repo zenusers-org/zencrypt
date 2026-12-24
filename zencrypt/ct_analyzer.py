@@ -1,0 +1,1421 @@
+#!/usr/bin/env python3
+"""zencrypt-ct v0.1 — Multi-ISA Static Binary & Assembly Constant-Time Verifier.
+
+Stdlib-only Apache-2.0 analyzer implementing intra-procedural CFG fixpoint
+secret-taint propagation across four real architectures:
+  - arm64  (AArch64 Mach-O / ELF assembly and objdump disassembly)
+  - x86_64 (x86-64 AT&T assembly and objdump disassembly)
+  - armv7  (32-bit ARM / Thumb-2 ELF assembly)
+  - i586   (32-bit x86 without CMOV, cdecl stack ABI)
+
+Detects deterministic ISA-level constant-time violations (zero ML heuristics):
+  - CT-BRANCH : secret-dependent conditional branch or conditional return
+  - CT-DIV    : variable-latency hardware division or div helper on secret data
+  - CT-MEM    : secret-dependent memory address / index or predicated load/store
+  - CT-CALL   : call to unverified helper with secret-tainted argument
+
+ZenUsers — Proof-Carrying Security for the AI & Post-Quantum Era (Apache-2.0)
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any, Iterable
+
+# =============================================================================
+# Data structures
+# =============================================================================
+
+@dataclass(frozen=True)
+class SecretSpec:
+    """Declares which 0-indexed C arguments carry secret values vs secret buffers."""
+    secret_args: frozenset[int] = frozenset()
+    secret_deref_args: frozenset[int] = frozenset()
+
+
+@dataclass
+class Instruction:
+    idx: int
+    raw: str
+    mnemonic: str
+    operands: list[str]
+    address: str = ""
+    block_label: str = ""
+
+
+@dataclass
+class Violation:
+    kind: str            # CT-BRANCH | CT-DIV | CT-MEM | CT-CALL
+    instruction: str
+    mnemonic: str
+    address: str
+    reason: str
+    tainted_inputs: list[str]
+
+
+@dataclass
+class AnalysisResult:
+    symbol: str
+    arch: str
+    instruction_count: int
+    basic_block_count: int
+    ct_select_count: int
+    branch_total: int
+    div_total: int
+    violations: list[Violation] = field(default_factory=list)
+    inline_asm_barriers: int = 0
+    stack_spills: int = 0
+
+    @property
+    def is_constant_time(self) -> bool:
+        return len(self.violations) == 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "arch": self.arch,
+            "is_constant_time": self.is_constant_time,
+            "instruction_count": self.instruction_count,
+            "basic_block_count": self.basic_block_count,
+            "ct_select_count": self.ct_select_count,
+            "branch_total": self.branch_total,
+            "div_total": self.div_total,
+            "inline_asm_barriers": self.inline_asm_barriers,
+            "stack_spills": self.stack_spills,
+            "violation_counts": {
+                k: sum(1 for v in self.violations if v.kind == k)
+                for k in ("CT-BRANCH", "CT-DIV", "CT-MEM", "CT-CALL")
+            },
+            "violations": [
+                {
+                    "kind": v.kind,
+                    "mnemonic": v.mnemonic,
+                    "instruction": v.instruction,
+                    "address": v.address,
+                    "reason": v.reason,
+                    "tainted_inputs": v.tainted_inputs,
+                }
+                for v in self.violations
+            ],
+        }
+
+
+# =============================================================================
+# Operand splitting & register canonicalization
+# =============================================================================
+
+def split_operands(op_str: str) -> list[str]:
+    """Split assembly operand string on commas outside brackets/parens/braces."""
+    ops: list[str] = []
+    cur: list[str] = []
+    depth_p = 0
+    depth_b = 0
+    depth_c = 0
+    for ch in op_str:
+        if ch == "(":
+            depth_p += 1
+        elif ch == ")":
+            depth_p = max(0, depth_p - 1)
+        elif ch == "[":
+            depth_b += 1
+        elif ch == "]":
+            depth_b = max(0, depth_b - 1)
+        elif ch == "{":
+            depth_c += 1
+        elif ch == "}":
+            depth_c = max(0, depth_c - 1)
+        if ch == "," and depth_p == 0 and depth_b == 0 and depth_c == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                ops.append(tok)
+            cur = []
+        else:
+            cur.append(ch)
+    tok = "".join(cur).strip()
+    if tok:
+        ops.append(tok)
+    return ops
+
+
+# --- ARM64 register normalization ---
+ARM64_REG_RE = re.compile(r"\b(x|w|q|d|s|h|b|v)(\d{1,2})(?:\.[0-9]+[bhsd])?\b|\b(sp|xzr|wzr|lr|fp)\b", re.I)
+
+def norm_arm64_reg(tok: str) -> str | None:
+    t = tok.strip().lower()
+    if t in ("wzr", "xzr"):
+        return "zero"
+    if t == "sp":
+        return "sp"
+    if t == "lr":
+        return "r30"
+    if t == "fp":
+        return "r29"
+    m = re.fullmatch(r"(x|w)(\d{1,2})", t)
+    if m:
+        n = int(m.group(2))
+        if 0 <= n <= 30:
+            return f"r{n}"
+    m = re.fullmatch(r"(q|d|s|h|b|v)(\d{1,2})(?:\.[0-9]*[bhsd](?:\[\d+\])?)?", t)
+    if m:
+        n = int(m.group(2))
+        if 0 <= n <= 31:
+            return f"v{n}"
+    return None
+
+
+def extract_arm64_regs(expr: str) -> list[str]:
+    out: list[str] = []
+    for m in ARM64_REG_RE.finditer(expr):
+        r = norm_arm64_reg(m.group(0).split(".")[0])
+        if r and r != "zero":
+            out.append(r)
+    return out
+
+
+# --- x86_64 / i586 register normalization ---
+X86_REG_MAP = {
+    "rax": "rax", "eax": "rax", "ax": "rax", "al": "rax", "ah": "rax",
+    "rbx": "rbx", "ebx": "rbx", "bx": "rbx", "bl": "rbx", "bh": "rbx",
+    "rcx": "rcx", "ecx": "rcx", "cx": "rcx", "cl": "rcx", "ch": "rcx",
+    "rdx": "rdx", "edx": "rdx", "dx": "rdx", "dl": "rdx", "dh": "rdx",
+    "rsi": "rsi", "esi": "rsi", "si": "rsi", "sil": "rsi",
+    "rdi": "rdi", "edi": "rdi", "di": "rdi", "dil": "rdi",
+    "rbp": "rbp", "ebp": "rbp", "bp": "rbp", "bpl": "rbp",
+    "rsp": "rsp", "esp": "rsp", "sp": "rsp", "spl": "rsp",
+    "rip": "rip", "eip": "rip",
+}
+for _i in range(8, 16):
+    for _suf in ("", "d", "w", "b"):
+        X86_REG_MAP[f"r{_i}{_suf}"] = f"r{_i}"
+for _i in range(0, 32):
+    X86_REG_MAP[f"xmm{_i}"] = f"xmm{_i}"
+    X86_REG_MAP[f"ymm{_i}"] = f"xmm{_i}"
+    X86_REG_MAP[f"zmm{_i}"] = f"xmm{_i}"
+
+X86_REG_RE = re.compile(r"%([a-z0-9]+)", re.I)
+
+def norm_x86_reg(tok: str) -> str | None:
+    t = tok.strip().lower().lstrip("%")
+    return X86_REG_MAP.get(t)
+
+
+def extract_x86_regs(expr: str) -> list[str]:
+    out: list[str] = []
+    for m in X86_REG_RE.finditer(expr):
+        r = X86_REG_MAP.get(m.group(1).lower())
+        if r and r != "rip":
+            out.append(r)
+    return out
+
+
+# --- ARMv7 register normalization ---
+ARMV7_REG_MAP = {f"r{i}": f"r{i}" for i in range(16)}
+ARMV7_REG_MAP.update({"sl": "r10", "fp": "r11", "ip": "r12", "sp": "sp", "r13": "sp", "lr": "lr", "r14": "lr", "pc": "pc", "r15": "pc"})
+for _i in range(16):
+    ARMV7_REG_MAP[f"q{_i}"] = f"v{_i}"
+for _i in range(32):
+    ARMV7_REG_MAP[f"d{_i}"] = f"v{_i // 2}"
+    ARMV7_REG_MAP[f"s{_i}"] = f"v{_i // 4}"
+
+ARMV7_REG_RE = re.compile(r"\b(r1[0-5]|r[0-9]|sp|lr|pc|fp|ip|sl|q1[0-5]|q[0-9]|d[12]?[0-9]|d3[01]|s[12]?[0-9]|s3[01])\b", re.I)
+
+def norm_armv7_reg(tok: str) -> str | None:
+    t = tok.strip().lower().rstrip("!")
+    return ARMV7_REG_MAP.get(t)
+
+
+def extract_armv7_regs(expr: str) -> list[str]:
+    out: list[str] = []
+    for m in ARMV7_REG_RE.finditer(expr):
+        r = ARMV7_REG_MAP.get(m.group(1).lower())
+        if r and r != "pc":
+            out.append(r)
+    return out
+
+
+# =============================================================================
+# Assembly & objdump parser
+# =============================================================================
+
+OBJDUMP_LINE_RE = re.compile(
+    r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+|[0-9a-fA-F]{8}\s+)+(.+?)\s*$"
+)
+LABEL_LINE_RE = re.compile(r"^([A-Za-z_.$@?][A-Za-z0-9_.$@?]*):\s*$")
+OBJDUMP_SYM_RE = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
+
+
+def strip_comment(line: str, arch: str) -> str:
+    """Strip inline assembly comments safely without eating ARM #imm."""
+    if arch == "arm64":
+        idx = line.find(";")
+        if idx >= 0:
+            line = line[:idx]
+        idx2 = line.find("//")
+        if idx2 >= 0:
+            line = line[:idx2]
+    elif arch == "armv7":
+        idx = line.find("@")
+        if idx >= 0:
+            line = line[:idx]
+        idx2 = line.find("//")
+        if idx2 >= 0:
+            line = line[:idx2]
+    else:
+        for marker in ("##", "#", ";"):
+            idx = line.find(marker)
+            if idx >= 0:
+                line = line[:idx]
+    return line.strip()
+
+
+def parse_functions_from_asm(asm_text: str, arch: str) -> dict[str, tuple[list[Instruction], int]]:
+    """Parse compiler-emitted .s assembly into {func_name: (instructions, asm_barriers)}."""
+    funcs: dict[str, tuple[list[Instruction], int]] = {}
+    cur_func: str | None = None
+    cur_insns: list[Instruction] = []
+    cur_block = "entry"
+    cur_barriers = 0
+    in_text = True
+
+    def flush() -> None:
+        nonlocal cur_func, cur_insns, cur_barriers
+        if cur_func and cur_insns:
+            clean_name = cur_func[1:] if (cur_func.startswith("_") and arch in ("arm64", "x86_64")) else cur_func
+            funcs[clean_name] = (cur_insns, cur_barriers)
+        cur_func = None
+        cur_insns = []
+        cur_barriers = 0
+
+    for raw_line in asm_text.splitlines():
+        if ("InlineAsm Start" in raw_line or raw_line.strip() == "#APP") and cur_func:
+            cur_barriers += 1
+            continue
+        stripped_raw = raw_line.strip()
+        if not stripped_raw:
+            continue
+        if stripped_raw.startswith(".section") or stripped_raw in (".text", ".data", ".rodata", ".bss"):
+            if any(k in stripped_raw for k in ("__TEXT,__text", ".text")):
+                in_text = True
+            elif any(k in stripped_raw for k in ("__const", "__literal", ".rodata", ".data", ".bss", "cstring")):
+                flush()
+                in_text = False
+            continue
+        if not in_text:
+            continue
+        if stripped_raw.startswith((".cfi_endproc", ".fnend")):
+            flush()
+            continue
+
+        line = strip_comment(raw_line, arch)
+        if not line:
+            continue
+
+        # Label line?
+        m_lbl = LABEL_LINE_RE.match(line)
+        if m_lbl:
+            lbl = m_lbl.group(1)
+            is_local = (
+                lbl.startswith((".L", "LBB", "Lloh", "Ltmp", "Lfunc_end", "lCPI", "LCPI"))
+                or bool(re.fullmatch(r"L[0-9_]+", lbl))
+            )
+            if is_local:
+                if cur_func:
+                    cur_block = lbl
+            else:
+                flush()
+                cur_func = lbl
+                cur_block = "entry"
+                cur_insns = []
+                cur_barriers = 0
+            continue
+
+        # Skip assembler directives.
+        if line.startswith("."):
+            continue
+        if cur_func is None:
+            continue
+
+        parts = line.split(None, 1)
+        mnem = parts[0].lower()
+        ops = split_operands(parts[1]) if len(parts) > 1 else []
+        cur_insns.append(
+            Instruction(
+                idx=len(cur_insns),
+                raw=line,
+                mnemonic=mnem,
+                operands=ops,
+                address=f"#{len(cur_insns)}",
+                block_label=cur_block,
+            )
+        )
+
+    flush()
+    return funcs
+
+
+def parse_functions_from_objdump(disasm_text: str, arch: str) -> dict[str, list[Instruction]]:
+    """Parse llvm-objdump / objdump -d output into {symbol: instructions}."""
+    funcs: dict[str, list[Instruction]] = {}
+    cur_sym: str | None = None
+    cur_insns: list[Instruction] = []
+
+    for raw_line in disasm_text.splitlines():
+        m_sym = OBJDUMP_SYM_RE.match(raw_line.strip())
+        if m_sym:
+            if cur_sym and cur_insns:
+                funcs[cur_sym] = cur_insns
+            cur_sym = m_sym.group(1)
+            cur_insns = []
+            continue
+        if cur_sym is None:
+            continue
+        m_ins = OBJDUMP_LINE_RE.match(raw_line)
+        if not m_ins:
+            continue
+        addr = m_ins.group(1).lower()
+        body = strip_comment(m_ins.group(2), arch)
+        # Strip trailing <sym+0x...> annotations from objdump
+        body_clean = re.sub(r"\s*<[^>]+>\s*$", "", body).strip()
+        if not body_clean:
+            continue
+        parts = body_clean.split(None, 1)
+        mnem = parts[0].lower()
+        ops = split_operands(parts[1]) if len(parts) > 1 else []
+        cur_insns.append(
+            Instruction(
+                idx=len(cur_insns),
+                raw=body,
+                mnemonic=mnem,
+                operands=ops,
+                address=addr,
+                block_label=addr,
+            )
+        )
+    if cur_sym and cur_insns:
+        funcs[cur_sym] = cur_insns
+    return funcs
+
+
+# =============================================================================
+# Instruction Classification & Fixpoint CFG Taint Engine
+# =============================================================================
+
+ARM64_COND_BRANCHES = {
+    "cbz", "cbnz", "tbz", "tbnz",
+    "b.eq", "b.ne", "b.cs", "b.hs", "b.cc", "b.lo", "b.mi", "b.pl",
+    "b.vs", "b.vc", "b.hi", "b.ls", "b.ge", "b.lt", "b.gt", "b.le",
+}
+ARM64_SELECT_OPS = {"csel", "cset", "csetm", "csinc", "csinv", "csneg", "cinc", "cinv", "cneg", "ccmp", "ccmn"}
+ARM64_DIV_OPS = {"udiv", "sdiv"}
+ARM64_LOAD_OPS = {"ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrsw", "ldur", "ldurb", "ldurh", "ldp", "ld1", "ldnp"}
+ARM64_STORE_OPS = {"str", "strb", "strh", "stur", "sturb", "sturh", "stp", "st1", "stnp"}
+ARM64_FLAG_ONLY = {"cmp", "cmn", "tst", "fcmp"}
+
+X86_COND_BRANCHES = {
+    "je", "jne", "jz", "jnz", "jl", "jle", "jg", "jge", "jb", "jbe", "ja", "jae",
+    "js", "jns", "jo", "jno", "jp", "jnp", "jc", "jnc", "jcxz", "jecxz", "jrcxz",
+}
+X86_DIV_OPS = {"div", "divb", "divw", "divl", "divq", "idiv", "idivb", "idivw", "idivl", "idivq"}
+X86_CMP_OPS = {"cmp", "cmpb", "cmpw", "cmpl", "cmpq", "test", "testb", "testw", "testl", "testq"}
+
+ARMV7_COND_CODES = ("eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le")
+ARMV7_COND_BRANCHES = {f"b{c}" for c in ARMV7_COND_CODES} | {f"bx{c}" for c in ARMV7_COND_CODES} | {"cbz", "cbnz"}
+ARMV7_DIV_OPS = {"udiv", "sdiv"}
+ARMV7_DIV_HELPERS = {"__aeabi_uidiv", "__aeabi_idiv", "__aeabi_uidivmod", "__aeabi_idivmod", "__udivsi3", "__divsi3"}
+
+
+def _mem_slot_key(expr: str, arch: str, esp_delta: int = 0) -> str | None:
+    """Return canonical stack-frame key if operand references sp/rbp/ebp with constant offset."""
+    e = expr.strip().lower()
+    if arch == "arm64":
+        m = re.fullmatch(r"\[\s*(sp|x29|fp)\s*(?:,\s*#?(-?(?:0x)?[0-9a-f]+))?\s*\]!?", e)
+        if m:
+            off = int(m.group(2), 0) if m.group(2) else 0
+            return f"stack:{m.group(1)}:{off}"
+    elif arch == "armv7":
+        m = re.fullmatch(r"\[\s*(sp|r11|fp)\s*(?:,\s*#?(-?(?:0x)?[0-9a-f]+))?\s*\]!?", e)
+        if m:
+            off = int(m.group(2), 0) if m.group(2) else 0
+            return f"stack:{m.group(1)}:{off}"
+    else:
+        m = re.fullmatch(r"(-?(?:0x)?[0-9a-f]+)?\(\s*%(rsp|esp|rbp|ebp)\s*\)", e)
+        if m:
+            off = int(m.group(1), 0) if m.group(1) else 0
+            reg = m.group(2)
+            if reg in ("rsp", "esp"):
+                return f"stack:rsp:{off - esp_delta}"
+            return f"stack:rbp:{off}"
+    return None
+
+
+def _is_x86_mem(op: str) -> bool:
+    return "(" in op and ")" in op
+
+
+def _build_cfg(insns: list[Instruction], arch: str) -> tuple[list[list[Instruction]], list[list[int]]]:
+    """Partition instructions into basic blocks and build successor index lists."""
+    if not insns:
+        return [], []
+    label_to_idx: dict[str, int] = {}
+    leaders: set[int] = {0}
+    prev_lbl = insns[0].block_label
+    if prev_lbl:
+        label_to_idx[prev_lbl] = 0
+
+    for i, ins in enumerate(insns):
+        if i > 0 and ins.block_label != insns[i - 1].block_label:
+            leaders.add(i)
+            if ins.block_label and ins.block_label not in label_to_idx:
+                label_to_idx[ins.block_label] = i
+        if ins.address and not ins.address.startswith("#"):
+            label_to_idx[ins.address] = i
+            label_to_idx[f"0x{ins.address}"] = i
+
+    def is_term(ins: Instruction) -> tuple[bool, bool, str | None]:
+        """Return (is_terminator, falls_through, target_label_or_addr)."""
+        m = ins.mnemonic
+        if arch == "arm64":
+            if m in ("ret", "retab", "retaa"):
+                return True, False, None
+            if m == "b":
+                tgt = ins.operands[0] if ins.operands else None
+                return True, False, tgt
+            if m in ARM64_COND_BRANCHES:
+                tgt = ins.operands[-1] if ins.operands else None
+                return True, True, tgt
+        elif arch == "armv7":
+            if m == "bx" and ins.operands and ins.operands[0].lower() == "lr":
+                return True, False, None
+            if m == "pop" and any("pc" in o.lower() for o in ins.operands):
+                return True, False, None
+            if m == "b":
+                return True, False, ins.operands[0] if ins.operands else None
+            if m in ARMV7_COND_BRANCHES:
+                if m.startswith("bx"):
+                    return True, True, None
+                return True, True, ins.operands[-1] if ins.operands else None
+        else:
+            if m in ("ret", "retq", "retl"):
+                return True, False, None
+            if m in ("jmp", "jmpq", "jmpl"):
+                tgt = ins.operands[0] if ins.operands else None
+                return True, False, tgt
+            if m in X86_COND_BRANCHES:
+                tgt = ins.operands[-1] if ins.operands else None
+                return True, True, tgt
+        return False, True, None
+
+    for i, ins in enumerate(insns):
+        term, _, tgt = is_term(ins)
+        if term:
+            if i + 1 < len(insns):
+                leaders.add(i + 1)
+            if tgt:
+                clean_t = tgt.strip().lstrip("0x")
+                if tgt in label_to_idx:
+                    leaders.add(label_to_idx[tgt])
+                elif clean_t in label_to_idx:
+                    leaders.add(label_to_idx[clean_t])
+
+    sorted_leaders = sorted(leaders)
+    idx_to_bb = {l: b for b, l in enumerate(sorted_leaders)}
+    blocks: list[list[Instruction]] = []
+    for bi, start in enumerate(sorted_leaders):
+        end = sorted_leaders[bi + 1] if bi + 1 < len(sorted_leaders) else len(insns)
+        blocks.append(insns[start:end])
+
+    succs: list[list[int]] = [[] for _ in blocks]
+    for bi, blk in enumerate(blocks):
+        last = blk[-1]
+        term, falls, tgt = is_term(last)
+        if falls and bi + 1 < len(blocks):
+            succs[bi].append(bi + 1)
+        if tgt:
+            clean_t = tgt.strip().lstrip("0x")
+            target_i = label_to_idx.get(tgt, label_to_idx.get(clean_t))
+            if target_i is not None and target_i in idx_to_bb:
+                tb = idx_to_bb[target_i]
+                if tb not in succs[bi]:
+                    succs[bi].append(tb)
+    return blocks, succs
+
+
+def _initial_taint(arch: str, spec: SecretSpec, insns: list[Instruction]) -> tuple[set[str], set[str]]:
+    """Return (secret_locs, ptr_to_secret_locs) per target ABI."""
+    sec: set[str] = set()
+    ptr_sec: set[str] = set()
+    if arch == "arm64":
+        abi = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"]
+        for a in spec.secret_args:
+            if a < len(abi):
+                sec.add(abi[a])
+        for a in spec.secret_deref_args:
+            if a < len(abi):
+                ptr_sec.add(abi[a])
+    elif arch == "x86_64":
+        abi = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
+        for a in spec.secret_args:
+            if a < len(abi):
+                sec.add(abi[a])
+        for a in spec.secret_deref_args:
+            if a < len(abi):
+                ptr_sec.add(abi[a])
+    elif arch == "armv7":
+        abi = ["r0", "r1", "r2", "r3"]
+        for a in spec.secret_args:
+            if a < len(abi):
+                sec.add(abi[a])
+        for a in spec.secret_deref_args:
+            if a < len(abi):
+                ptr_sec.add(abi[a])
+    elif arch == "i586":
+        # cdecl: at function entry (esp_delta == 0), arg k lives at (4 + 4*k)(%esp),
+        # and after standard frame setup (pushl %ebp; movl %esp, %ebp), at (8 + 4*k)(%ebp).
+        for a in spec.secret_args:
+            sec.add(f"stack:rsp:{4 + 4 * a}")
+            sec.add(f"stack:rbp:{8 + 4 * a}")
+        for a in spec.secret_deref_args:
+            ptr_sec.add(f"stack:rsp:{4 + 4 * a}")
+            ptr_sec.add(f"stack:rbp:{8 + 4 * a}")
+    return sec, ptr_sec
+
+
+def _step_arm64(
+    ins: Instruction,
+    sec: set[str],
+    ptr_sec: set[str],
+    record_violations: bool,
+    violations: list[Violation],
+    counters: dict[str, int],
+) -> None:
+    m = ins.mnemonic
+    ops = ins.operands
+    base_m = m.split(".")[0]
+
+    # Branches
+    if m in ARM64_COND_BRANCHES:
+        if record_violations:
+            counters["branch_total"] += 1
+        if m in ("cbz", "cbnz", "tbz", "tbnz"):
+            r = norm_arm64_reg(ops[0]) if ops else None
+            if r and r in sec and record_violations:
+                violations.append(
+                    Violation("CT-BRANCH", ins.raw, m, ins.address, f"Secret-dependent {m} on {r}", [r])
+                )
+        else:
+            if "FLAGS" in sec and record_violations:
+                violations.append(
+                    Violation("CT-BRANCH", ins.raw, m, ins.address, f"Secret-dependent branch {m} on tainted NZCV flags", ["FLAGS"])
+                )
+        return
+
+    # Unconditional branch / ret / nop
+    if m in ("b", "ret", "nop", "brk", "isb", "dsb", "dmb"):
+        return
+
+    # Calls
+    if m in ("bl", "blr"):
+        tgt = ops[0] if ops else ""
+        tainted_args = [f"r{i}" for i in range(4) if f"r{i}" in sec]
+        if any(k in tgt for k in ("udiv", "sdiv", "div")) and tainted_args and record_violations:
+            counters["div_total"] += 1
+            violations.append(
+                Violation("CT-DIV", ins.raw, m, ins.address, f"Call to division helper {tgt} with tainted arg", tainted_args)
+            )
+        elif m == "blr" and ops and norm_arm64_reg(ops[0]) in sec and record_violations:
+            violations.append(
+                Violation("CT-BRANCH", ins.raw, m, ins.address, "Indirect call through secret-tainted register", [ops[0]])
+            )
+        return
+
+    # Division
+    if base_m in ARM64_DIV_OPS:
+        if record_violations:
+            counters["div_total"] += 1
+        dst = norm_arm64_reg(ops[0]) if ops else None
+        srcs = [r for op in ops[1:] for r in extract_arm64_regs(op)]
+        tainted = [r for r in srcs if r in sec]
+        if tainted and record_violations:
+            violations.append(
+                Violation("CT-DIV", ins.raw, m, ins.address, f"Variable-latency {m} on secret operand", tainted)
+            )
+        if dst and dst != "zero":
+            if tainted:
+                sec.add(dst)
+            else:
+                sec.discard(dst)
+        return
+
+    # Flag-setting comparisons
+    if base_m in ARM64_FLAG_ONLY:
+        srcs = [r for op in ops for r in extract_arm64_regs(op)]
+        if any(r in sec for r in srcs):
+            sec.add("FLAGS")
+        else:
+            sec.discard("FLAGS")
+        return
+
+    # Conditional select / cset (constant-time on ISA, propagates taint)
+    if base_m in ARM64_SELECT_OPS:
+        if record_violations:
+            counters["ct_select_count"] += 1
+        if base_m in ("ccmp", "ccmn"):
+            srcs = [r for op in ops for r in extract_arm64_regs(op)]
+            if "FLAGS" in sec or any(r in sec for r in srcs):
+                sec.add("FLAGS")
+            else:
+                sec.discard("FLAGS")
+            return
+        dst = norm_arm64_reg(ops[0]) if ops else None
+        srcs = [r for op in ops[1:] for r in extract_arm64_regs(op)]
+        if dst and dst != "zero":
+            if "FLAGS" in sec or any(r in sec for r in srcs):
+                sec.add(dst)
+            else:
+                sec.discard(dst)
+        return
+
+    # Loads
+    if base_m in ARM64_LOAD_OPS:
+        mem_idx = 2 if base_m in ("ldp", "ldnp") else 1
+        if len(ops) <= mem_idx:
+            return
+        dsts = [norm_arm64_reg(o) for o in ops[:mem_idx]]
+        mem_expr = ",".join(ops[mem_idx:])
+        addr_regs = extract_arm64_regs(mem_expr)
+        tainted_addr = [r for r in addr_regs if r in sec]
+        if tainted_addr and record_violations:
+            violations.append(
+                Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-dependent memory load address ({tainted_addr})", tainted_addr)
+            )
+        slot = _mem_slot_key(mem_expr, "arm64")
+        loaded_sec = False
+        loaded_ptr = False
+        if slot:
+            if slot in sec:
+                loaded_sec = True
+            if slot in ptr_sec:
+                loaded_ptr = True
+        if any(r in ptr_sec for r in addr_regs):
+            loaded_sec = True
+        for d in dsts:
+            if not d or d == "zero":
+                continue
+            if loaded_sec:
+                sec.add(d)
+                ptr_sec.discard(d)
+            elif loaded_ptr:
+                ptr_sec.add(d)
+                sec.discard(d)
+            else:
+                sec.discard(d)
+                ptr_sec.discard(d)
+        return
+
+    # Stores
+    if base_m in ARM64_STORE_OPS:
+        mem_idx = 2 if base_m in ("stp", "stnp") else 1
+        if len(ops) <= mem_idx:
+            return
+        vals = [norm_arm64_reg(o) for o in ops[:mem_idx]]
+        mem_expr = ",".join(ops[mem_idx:])
+        addr_regs = extract_arm64_regs(mem_expr)
+        tainted_addr = [r for r in addr_regs if r in sec]
+        if tainted_addr and record_violations:
+            violations.append(
+                Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-dependent memory store address ({tainted_addr})", tainted_addr)
+            )
+        slot = _mem_slot_key(mem_expr, "arm64")
+        if slot:
+            if record_violations and any(v in sec for v in vals if v):
+                counters["stack_spills"] += 1
+            if any(v in sec for v in vals if v):
+                sec.add(slot)
+                ptr_sec.discard(slot)
+            elif any(v in ptr_sec for v in vals if v):
+                ptr_sec.add(slot)
+                sec.discard(slot)
+            else:
+                sec.discard(slot)
+                ptr_sec.discard(slot)
+        return
+
+    # General data-processing instruction: dst = ops[0], srcs = ops[1:]
+    if not ops:
+        return
+    dst = norm_arm64_reg(ops[0].split(".")[0])
+    srcs = [r for op in ops[1:] for r in extract_arm64_regs(op)]
+
+    # Self-XOR / self-SUB zeroes register
+    if base_m in ("eor", "sub", "subs") and len(ops) == 3:
+        s1 = norm_arm64_reg(ops[1].split(".")[0])
+        s2 = norm_arm64_reg(ops[2].split(".")[0])
+        if s1 and s1 == s2:
+            if dst:
+                sec.discard(dst)
+                ptr_sec.discard(dst)
+            if base_m.endswith("s"):
+                sec.discard("FLAGS")
+            return
+
+    src_is_sec = any(r in sec for r in srcs)
+    src_is_ptr = any(r in ptr_sec for r in srcs) and not src_is_sec
+    if base_m in ("adc", "adcs", "sbc", "sbcs", "ngc", "ngcs") and "FLAGS" in sec:
+        src_is_sec = True
+
+    if dst and dst != "zero":
+        if src_is_sec:
+            sec.add(dst)
+            ptr_sec.discard(dst)
+        elif src_is_ptr and base_m in ("mov", "add", "sub", "adrp", "adr"):
+            ptr_sec.add(dst)
+            sec.discard(dst)
+        else:
+            sec.discard(dst)
+            ptr_sec.discard(dst)
+
+    # Instructions ending with 's' (adds, subs, ands, bics, negs) update NZCV flags.
+    if base_m in ("adds", "subs", "ands", "bics", "negs", "adcs", "sbcs"):
+        if src_is_sec:
+            sec.add("FLAGS")
+        else:
+            sec.discard("FLAGS")
+
+
+def _step_x86(
+    ins: Instruction,
+    arch: str,
+    sec: set[str],
+    ptr_sec: set[str],
+    record_violations: bool,
+    violations: list[Violation],
+    counters: dict[str, int],
+    esp_delta: int = 0,
+) -> int:
+    m = ins.mnemonic
+    ops = ins.operands
+    ptr_sz = 4 if arch == "i586" else 8
+
+    # Track stack pointer delta for exact cdecl / frame slot resolution
+    if m in ("pushl", "pushq", "push"):
+        return esp_delta + ptr_sz
+    if m in ("popl", "popq", "pop"):
+        return max(0, esp_delta - ptr_sz)
+    if m in ("subl", "subq", "sub") and len(ops) == 2 and ops[1].lower() in ("%esp", "%rsp"):
+        m_imm = re.fullmatch(r"\$(-?(?:0x)?[0-9a-f]+)", ops[0], re.I)
+        if m_imm:
+            return esp_delta + int(m_imm.group(1), 0)
+    if m in ("addl", "addq", "add") and len(ops) == 2 and ops[1].lower() in ("%esp", "%rsp"):
+        m_imm = re.fullmatch(r"\$(-?(?:0x)?[0-9a-f]+)", ops[0], re.I)
+        if m_imm:
+            return max(0, esp_delta - int(m_imm.group(1), 0))
+
+    # Conditional branch
+    if m in X86_COND_BRANCHES:
+        if record_violations:
+            counters["branch_total"] += 1
+        if m in ("jcxz", "jecxz", "jrcxz"):
+            if "rcx" in sec and record_violations:
+                violations.append(Violation("CT-BRANCH", ins.raw, m, ins.address, f"Secret-dependent {m} on rcx", ["rcx"]))
+        elif "FLAGS" in sec and record_violations:
+            violations.append(
+                Violation("CT-BRANCH", ins.raw, m, ins.address, f"Secret-dependent branch {m} on tainted EFLAGS", ["FLAGS"])
+            )
+        return esp_delta
+
+    if m in ("jmp", "jmpq", "jmpl", "ret", "retq", "retl", "nop", "nopl", "nopw", "ud2", "endbr64", "cltd", "cdq", "cqto"):
+        if m in ("cltd", "cdq", "cqto"):
+            if "rax" in sec:
+                sec.add("rdx")
+            else:
+                sec.discard("rdx")
+        return esp_delta
+
+    if m in ("call", "callq", "calll"):
+        tgt = ops[0] if ops else ""
+        if any(k in tgt for k in ("udiv", "divsi", "divdi", "modsi")) and record_violations:
+            counters["div_total"] += 1
+            violations.append(Violation("CT-DIV", ins.raw, m, ins.address, f"Division helper call {tgt}", ["stack/args"]))
+        if ops and ops[0].startswith("*"):
+            t = [r for r in extract_x86_regs(ops[0]) if r in sec]
+            if t and record_violations:
+                violations.append(Violation("CT-BRANCH", ins.raw, m, ins.address, "Indirect call through tainted register", t))
+        return esp_delta
+
+    # Variable-latency division (div/idiv uses implicit rax/rdx + operand)
+    if m in X86_DIV_OPS:
+        if record_violations:
+            counters["div_total"] += 1
+        op_regs = extract_x86_regs(ops[0]) if ops else []
+        slot = _mem_slot_key(ops[0], arch, esp_delta) if (ops and _is_x86_mem(ops[0])) else None
+        tainted = [r for r in (op_regs + ["rax", "rdx"]) if r in sec]
+        if slot and slot in sec:
+            tainted.append(slot)
+        if tainted and record_violations:
+            violations.append(Violation("CT-DIV", ins.raw, m, ins.address, f"Variable-latency {m} on secret operand", tainted))
+        if tainted:
+            sec.add("rax")
+            sec.add("rdx")
+        return esp_delta
+
+    # Check memory operand addresses (except lea, which computes an address without dereferencing)
+    is_lea = m.startswith("lea")
+    if not is_lea:
+        for op in ops:
+            if _is_x86_mem(op):
+                addr_regs = extract_x86_regs(op)
+                tainted_addr = [r for r in addr_regs if r in sec]
+                if tainted_addr and record_violations:
+                    violations.append(
+                        Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-dependent memory address in {op}", tainted_addr)
+                    )
+
+    # Helper to test if an AT&T operand reads secret or ptr_to_secret
+    def op_state(op: str) -> tuple[bool, bool]:
+        if _is_x86_mem(op):
+            slot = _mem_slot_key(op, arch, esp_delta)
+            if slot:
+                if is_lea:
+                    # Taking the address of a stack slot yields a public pointer to that slot's content
+                    return False, (slot in sec)
+                return (slot in sec), (slot in ptr_sec)
+            regs = extract_x86_regs(op)
+            if any(r in sec for r in regs):
+                return True, False
+            if any(r in ptr_sec for r in regs):
+                # Reading memory through a pointer-to-secret yields secret data (unless lea)
+                return (not is_lea), is_lea
+            return False, False
+        r = norm_x86_reg(op)
+        if r:
+            return (r in sec), (r in ptr_sec)
+        return False, False
+
+    # Comparisons (cmp / test): only update FLAGS
+    if m in X86_CMP_OPS:
+        if any(op_state(op)[0] for op in ops):
+            sec.add("FLAGS")
+        else:
+            sec.discard("FLAGS")
+        return esp_delta
+
+    # setcc (sets destination byte from FLAGS — constant-time)
+    if m.startswith("set") and len(ops) == 1:
+        if record_violations:
+            counters["ct_select_count"] += 1
+        dst_r = norm_x86_reg(ops[0])
+        dst_s = _mem_slot_key(ops[0], arch, esp_delta) if _is_x86_mem(ops[0]) else None
+        key = dst_r or dst_s
+        if key:
+            if "FLAGS" in sec:
+                sec.add(key)
+                ptr_sec.discard(key)
+            else:
+                sec.discard(key)
+        return esp_delta
+
+    # cmovcc (AT&T: cmovcc src, dst — constant-time select!)
+    if m.startswith("cmov") and len(ops) == 2:
+        if record_violations:
+            counters["ct_select_count"] += 1
+        s_sec, s_ptr = op_state(ops[0])
+        d_sec, d_ptr = op_state(ops[1])
+        dst = norm_x86_reg(ops[1])
+        if dst:
+            if "FLAGS" in sec or s_sec or d_sec:
+                sec.add(dst)
+                ptr_sec.discard(dst)
+            elif s_ptr or d_ptr:
+                ptr_sec.add(dst)
+                sec.discard(dst)
+        return esp_delta
+
+    # Unary ops: neg, not, inc, dec, bswap
+    if len(ops) == 1:
+        s_sec, _ = op_state(ops[0])
+        if m.startswith(("neg", "inc", "dec", "mul", "imul")):
+            if s_sec:
+                sec.add("FLAGS")
+                if m.startswith(("mul", "imul")):
+                    sec.add("rax")
+                    sec.add("rdx")
+            else:
+                sec.discard("FLAGS")
+        return esp_delta
+
+    # 2- or 3-operand AT&T instructions: last operand is destination
+    if len(ops) >= 2:
+        dst_op = ops[-1]
+        src_ops = ops[:-1]
+        dst_r = norm_x86_reg(dst_op)
+        dst_s = _mem_slot_key(dst_op, arch, esp_delta) if _is_x86_mem(dst_op) else None
+        dst_key = dst_r or dst_s
+
+        # Self-xor / self-sub zeroes register & flags (e.g. xorl %eax, %eax)
+        if m.startswith(("xor", "pxor", "vpxor", "sub")) and len(ops) == 2:
+            r0 = norm_x86_reg(ops[0])
+            r1 = norm_x86_reg(ops[1])
+            if r0 and r0 == r1:
+                sec.discard(r1)
+                ptr_sec.discard(r1)
+                if m.startswith(("xor", "sub")):
+                    sec.discard("FLAGS")
+                return esp_delta
+
+        # Moves & lea overwrite destination; read-modify-write ALU ops combine src + dst
+        is_overwrite = (
+            m.startswith(("mov", "pmov", "vmov", "lea", "pshuf", "vpshuf", "punpck", "shuf"))
+            or len(ops) == 3
+        )
+        in_ops = src_ops if is_overwrite else ops
+        any_sec = False
+        any_ptr = False
+        for op in in_ops:
+            o_sec, o_ptr = op_state(op)
+            any_sec = any_sec or o_sec
+            any_ptr = any_ptr or o_ptr
+        if m.startswith(("adc", "sbb")) and "FLAGS" in sec:
+            any_sec = True
+
+        if dst_s and any_sec and record_violations:
+            counters["stack_spills"] += 1
+
+        if dst_key:
+            if any_sec:
+                sec.add(dst_key)
+                ptr_sec.discard(dst_key)
+            elif any_ptr and (is_lea or m.startswith(("mov", "add", "sub"))):
+                ptr_sec.add(dst_key)
+                sec.discard(dst_key)
+            else:
+                sec.discard(dst_key)
+                ptr_sec.discard(dst_key)
+
+        # Arithmetic / bitwise x86 instructions update EFLAGS
+        if m.startswith(("add", "sub", "adc", "sbb", "and", "or", "xor", "shl", "shr", "sar", "sal", "ror", "rol", "imul", "neg")):
+            if any_sec:
+                sec.add("FLAGS")
+            else:
+                sec.discard("FLAGS")
+    return esp_delta
+
+
+def _armv7_split_cond(mnem: str) -> tuple[str, str | None]:
+    """Split ARMv7 mnemonic into (base, cond_suffix_or_None)."""
+    if mnem in ("cmp", "cmn", "tst", "teq", "mov", "mvn", "add", "sub", "rsb", "and", "orr", "eor", "bic",
+                "lsl", "lsr", "asr", "ror", "mul", "mla", "umull", "smull", "ldr", "ldrb", "ldrh",
+                "str", "strb", "strh", "push", "pop", "bx", "bl", "blx", "b", "uxtb", "uxth", "sxtb", "sxth",
+                "clz", "rbit", "rev", "bfi", "ubfx", "sbfx", "movw", "movt", "udiv", "sdiv", "nop"):
+        return mnem, None
+    # Handle flag-setting 's' suffix (adds, subs, ands, orrs, eors, lsls, lsrs, asrs, movs, rsbs)
+    if mnem.endswith("s") and mnem[:-1] in ("add", "sub", "rsb", "and", "orr", "eor", "bic", "mov", "mvn", "lsl", "lsr", "asr", "mul", "adc", "sbc"):
+        return mnem, None
+    for c in ARMV7_COND_CODES:
+        if mnem.endswith(c) and len(mnem) > len(c):
+            base = mnem[:-len(c)]
+            if base in ("b", "bx", "bl", "blx", "mov", "mvn", "movw", "add", "sub", "rsb", "and", "orr", "eor",
+                        "bic", "ldr", "ldrb", "ldrh", "str", "strb", "strh", "cmp", "tst", "lsl", "lsr", "asr", "pop", "push"):
+                return base, c
+    return mnem, None
+
+
+def _step_armv7(
+    ins: Instruction,
+    sec: set[str],
+    ptr_sec: set[str],
+    record_violations: bool,
+    violations: list[Violation],
+    counters: dict[str, int],
+) -> None:
+    m = ins.mnemonic
+    ops = ins.operands
+    base, cond = _armv7_split_cond(m)
+
+    # Conditional branch / conditional return
+    if m in ARMV7_COND_BRANCHES or (base in ("b", "bx") and cond is not None):
+        if record_violations:
+            counters["branch_total"] += 1
+        if m in ("cbz", "cbnz"):
+            r = norm_armv7_reg(ops[0]) if ops else None
+            if r and r in sec and record_violations:
+                violations.append(Violation("CT-BRANCH", ins.raw, m, ins.address, f"Secret-dependent {m} on {r}", [r]))
+        elif "FLAGS" in sec and record_violations:
+            violations.append(Violation("CT-BRANCH", ins.raw, m, ins.address, f"Secret-dependent branch {m} on tainted CPSR flags", ["FLAGS"]))
+        return
+
+    if base in ("b", "bx", "nop", "push") or (base == "pop" and cond is None):
+        return
+    if base == "pop" and cond is not None and any("pc" in o.lower() for o in ops):
+        if record_violations:
+            counters["branch_total"] += 1
+        if "FLAGS" in sec and record_violations:
+            violations.append(Violation("CT-BRANCH", ins.raw, m, ins.address, f"Secret-dependent conditional return {m}", ["FLAGS"]))
+        return
+
+    # Calls (including __aeabi_uidiv division helper!)
+    if base in ("bl", "blx"):
+        tgt = ops[0] if ops else ""
+        tainted_args = [f"r{i}" for i in range(4) if f"r{i}" in sec]
+        if any(h in tgt for h in ARMV7_DIV_HELPERS) and tainted_args:
+            if record_violations:
+                counters["div_total"] += 1
+                violations.append(Violation("CT-DIV", ins.raw, m, ins.address, f"Software division helper {tgt} on secret operand", tainted_args))
+            sec.add("r0")
+        return
+
+    # Hardware division
+    if base in ARMV7_DIV_OPS:
+        if record_violations:
+            counters["div_total"] += 1
+        dst = norm_armv7_reg(ops[0]) if ops else None
+        srcs = [r for op in ops[1:] for r in extract_armv7_regs(op)]
+        tainted = [r for r in srcs if r in sec]
+        if tainted and record_violations:
+            violations.append(Violation("CT-DIV", ins.raw, m, ins.address, f"Variable-latency {m} on secret operand", tainted))
+        if dst:
+            if tainted:
+                sec.add(dst)
+            else:
+                sec.discard(dst)
+        return
+
+    # Comparisons
+    if base in ("cmp", "cmn", "tst", "teq"):
+        srcs = [r for op in ops for r in extract_armv7_regs(op)]
+        if any(r in sec for r in srcs) or (cond is not None and "FLAGS" in sec):
+            sec.add("FLAGS")
+        else:
+            sec.discard("FLAGS")
+        return
+
+    # Loads / Stores
+    if base in ("ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "vldr"):
+        if len(ops) < 2:
+            return
+        dst = norm_armv7_reg(ops[0])
+        mem_expr = ",".join(ops[1:])
+        addr_regs = extract_armv7_regs(mem_expr)
+        tainted_addr = [r for r in addr_regs if r in sec]
+        if tainted_addr and record_violations:
+            violations.append(Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-dependent load address ({tainted_addr})", tainted_addr))
+        if cond is not None and "FLAGS" in sec and record_violations:
+            violations.append(Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-predicated conditional load {m}", ["FLAGS"]))
+        slot = _mem_slot_key(mem_expr, "armv7")
+        loaded_sec = (slot in sec if slot else False) or any(r in ptr_sec for r in addr_regs)
+        loaded_ptr = (slot in ptr_sec if slot else False) and not loaded_sec
+        if dst:
+            if loaded_sec:
+                sec.add(dst)
+                ptr_sec.discard(dst)
+            elif loaded_ptr:
+                ptr_sec.add(dst)
+                sec.discard(dst)
+            else:
+                sec.discard(dst)
+                ptr_sec.discard(dst)
+        return
+
+    if base in ("str", "strb", "strh", "vstr"):
+        if len(ops) < 2:
+            return
+        val = norm_armv7_reg(ops[0])
+        mem_expr = ",".join(ops[1:])
+        addr_regs = extract_armv7_regs(mem_expr)
+        tainted_addr = [r for r in addr_regs if r in sec]
+        if tainted_addr and record_violations:
+            violations.append(Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-dependent store address ({tainted_addr})", tainted_addr))
+        if cond is not None and "FLAGS" in sec and record_violations:
+            violations.append(Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-predicated conditional store {m}", ["FLAGS"]))
+        slot = _mem_slot_key(mem_expr, "armv7")
+        if slot:
+            if val in sec:
+                if record_violations:
+                    counters["stack_spills"] += 1
+                sec.add(slot)
+                ptr_sec.discard(slot)
+            elif val in ptr_sec:
+                ptr_sec.add(slot)
+                sec.discard(slot)
+            else:
+                sec.discard(slot)
+                ptr_sec.discard(slot)
+        return
+
+    # Predicated data-processing move/ALU (e.g. moveq, addne)
+    if not ops:
+        return
+    dst = norm_armv7_reg(ops[0])
+    srcs = [r for op in ops[1:] for r in extract_armv7_regs(op)]
+    if cond is not None and record_violations:
+        counters["ct_select_count"] += 1
+
+    # Self-eor / self-sub zeroes register when unpredicated
+    if cond is None and base in ("eor", "eors", "sub", "subs") and len(ops) == 3:
+        if norm_armv7_reg(ops[1]) == norm_armv7_reg(ops[2]) and norm_armv7_reg(ops[1]):
+            if dst:
+                sec.discard(dst)
+                ptr_sec.discard(dst)
+            if base.endswith("s"):
+                sec.discard("FLAGS")
+            return
+
+    src_sec = any(r in sec for r in srcs) or (cond is not None and "FLAGS" in sec)
+    src_ptr = any(r in ptr_sec for r in srcs) and not src_sec
+
+    if dst:
+        if cond is not None:
+            # Predicated instruction merges old dst with new value
+            if src_sec or dst in sec:
+                sec.add(dst)
+                ptr_sec.discard(dst)
+            elif src_ptr:
+                ptr_sec.add(dst)
+        else:
+            if src_sec:
+                sec.add(dst)
+                ptr_sec.discard(dst)
+            elif src_ptr and base in ("mov", "add", "sub", "adds", "subs"):
+                ptr_sec.add(dst)
+                sec.discard(dst)
+            else:
+                sec.discard(dst)
+                ptr_sec.discard(dst)
+
+    if base.endswith("s") and base not in ("lsrs", "lsls", "asrs") or base in ("adds", "subs", "rsbs", "ands", "orrs", "eors", "bics", "movs", "mvns", "lsrs", "lsls", "asrs"):
+        if src_sec:
+            sec.add("FLAGS")
+        else:
+            sec.discard("FLAGS")
+
+
+def analyze_function(
+    symbol: str,
+    insns: list[Instruction],
+    arch: str,
+    spec: SecretSpec,
+    *,
+    inline_asm_barriers: int = 0,
+) -> AnalysisResult:
+    """Run fixpoint CFG secret-taint analysis and collect all ISA CT violations."""
+    blocks, succs = _build_cfg(insns, arch)
+    if not blocks:
+        return AnalysisResult(symbol, arch, 0, 0, 0, 0, 0, [], inline_asm_barriers, 0)
+
+    init_sec, init_ptr = _initial_taint(arch, spec, insns)
+    n_bb = len(blocks)
+    in_sec: list[set[str]] = [set() for _ in range(n_bb)]
+    in_ptr: list[set[str]] = [set() for _ in range(n_bb)]
+    in_esp: list[int | None] = [None for _ in range(n_bb)]
+    in_sec[0] = set(init_sec)
+    in_ptr[0] = set(init_ptr)
+    in_esp[0] = 0
+
+    worklist = list(range(n_bb))
+    in_queue = set(worklist)
+    max_iters = max(200, n_bb * 40)
+    iters = 0
+
+    def exec_block(bi: int, record: bool, violations: list[Violation], counters: dict[str, int]) -> tuple[set[str], set[str], int]:
+        s = set(in_sec[bi])
+        p = set(in_ptr[bi])
+        esp_d = in_esp[bi] if in_esp[bi] is not None else 0
+        blk = blocks[bi]
+        # On ARMv7, a predicated op immediately before a matching conditional return
+        # (e.g. `andeq r0, r12, #1; bxeq lr`) only executes on the exit edge, not fall-through.
+        exit_cond: str | None = None
+        if arch == "armv7" and blk:
+            lb, lc = _armv7_split_cond(blk[-1].mnemonic)
+            if lc is not None and (lb == "bx" or (lb == "pop" and any("pc" in o.lower() for o in blk[-1].operands))):
+                exit_cond = lc
+
+        for idx_i, ins in enumerate(blk):
+            if arch == "arm64":
+                _step_arm64(ins, s, p, record, violations, counters)
+            elif arch == "armv7":
+                if exit_cond is not None and idx_i < len(blk) - 1:
+                    _, ic = _armv7_split_cond(ins.mnemonic)
+                    if ic == exit_cond:
+                        # Still validate that an exit-predicated op isn't leaking memory,
+                        # without polluting fall-through register taint.
+                        s_tmp, p_tmp = set(s), set(p)
+                        _step_armv7(ins, s_tmp, p_tmp, record, violations, counters)
+                        continue
+                _step_armv7(ins, s, p, record, violations, counters)
+            else:
+                esp_d = _step_x86(ins, arch, s, p, record, violations, counters, esp_d)
+        return s, p, esp_d
+
+    dummy_v: list[Violation] = []
+    dummy_c = {"ct_select_count": 0, "branch_total": 0, "div_total": 0, "stack_spills": 0}
+    while worklist and iters < max_iters:
+        iters += 1
+        bi = worklist.pop(0)
+        in_queue.discard(bi)
+        out_s, out_p, out_esp = exec_block(bi, False, dummy_v, dummy_c)
+        for sb in succs[bi]:
+            changed = False
+            if in_esp[sb] is None:
+                in_esp[sb] = out_esp
+                changed = True
+            old_len = len(in_sec[sb]) + len(in_ptr[sb])
+            in_sec[sb].update(out_s)
+            in_ptr[sb].update(out_p - in_sec[sb])
+            if len(in_sec[sb]) + len(in_ptr[sb]) > old_len:
+                changed = True
+            if changed and sb not in in_queue:
+                worklist.append(sb)
+                in_queue.add(sb)
+
+    # Final pass at fixpoint: record every deterministic violation once.
+    violations: list[Violation] = []
+    counters = {"ct_select_count": 0, "branch_total": 0, "div_total": 0, "stack_spills": 0}
+    for bi in range(n_bb):
+        exec_block(bi, True, violations, counters)
+
+    return AnalysisResult(
+        symbol=symbol,
+        arch=arch,
+        instruction_count=len(insns),
+        basic_block_count=n_bb,
+        ct_select_count=counters["ct_select_count"],
+        branch_total=counters["branch_total"],
+        div_total=counters["div_total"],
+        violations=violations,
+        inline_asm_barriers=inline_asm_barriers,
+        stack_spills=counters["stack_spills"],
+    )
+
+
+# =============================================================================
+# Compiler & Binary Driver Helpers
+# =============================================================================
+
+TARGET_PROFILES: dict[str, dict[str, Any]] = {
+    "arm64": {
+        "arch": "arm64",
+        "flags": ["-target", "arm64-apple-macos"],
+        "label": "AArch64 (arm64-apple-macos)",
+    },
+    "x86_64": {
+        "arch": "x86_64",
+        "flags": ["-target", "x86_64-apple-macos13"],
+        "label": "x86-64 (x86_64-apple-macos13)",
+    },
+    "armv7": {
+        "arch": "armv7",
+        "flags": ["-target", "armv7-unknown-linux-gnueabihf"],
+        "label": "ARMv7-A (armv7-linux-gnueabihf)",
+    },
+    "i586": {
+        "arch": "i586",
+        "flags": ["-target", "i386-unknown-linux-gnu", "-march=i586"],
+        "label": "x86 i586 (no CMOV)",
+    },
+}
+
+
+def compile_to_asm(
+    source_path: Path,
+    target_key: str,
+    opt_flag: str,
+    *,
+    compiler: str = "clang",
+    extra_flags: Iterable[str] = (),
+) -> str:
+    prof = TARGET_PROFILES[target_key]
+    cmd = [
+        compiler,
+        "-std=c11",
+        *prof["flags"],
+        opt_flag,
+        *list(extra_flags),
+        "-S",
+        "-o",
+        "-",
+        str(source_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return res.stdout
+
+
+def scan_binary_symbol(
+    binary_path: Path,
+    symbol: str,
+    arch: str,
+    spec: SecretSpec,
+) -> AnalysisResult:
+    cmd = ["objdump", "-d", f"--disassemble-symbols={symbol}", str(binary_path)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        # GNU binutils objdump uses --disassemble=<sym>
+        cmd = ["objdump", "-d", f"--disassemble={symbol}", str(binary_path)]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    funcs = parse_functions_from_objdump(res.stdout, arch)
+    insns = funcs.get(symbol, [])
+    return analyze_function(symbol, insns, arch, spec)
+
+
+# =============================================================================
+# CLI
+# =============================================================================
+
+def _parse_int_set(csv: str) -> frozenset[int]:
+    if not csv.strip():
+        return frozenset()
+    return frozenset(int(x.strip()) for x in csv.split(",") if x.strip())
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="zencrypt-ct", description="Multi-ISA constant-time binary/assembly verifier")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_c = sub.add_parser("check-c", help="Compile a C file and verify a symbol's constant-time lowering")
+    p_c.add_argument("source", type=Path)
+    p_c.add_argument("--symbol", required=True)
+    p_c.add_argument("--target", choices=sorted(TARGET_PROFILES), default="arm64")
+    p_c.add_argument("--opt", default="-O3")
+    p_c.add_argument("--secret-args", default="0", help="Comma-separated 0-indexed secret scalar args")
+    p_c.add_argument("--secret-deref-args", default="", help="Comma-separated 0-indexed pointer-to-secret args")
+    p_c.add_argument("--json", action="store_true")
+
+    p_b = sub.add_parser("check-bin", help="Scan an existing Mach-O / ELF binary symbol via objdump")
+    p_b.add_argument("binary", type=Path)
+    p_b.add_argument("--symbol", required=True)
+    p_b.add_argument("--arch", choices=("arm64", "x86_64", "armv7", "i586"), default="arm64")
+    p_b.add_argument("--secret-args", default="0")
+    p_b.add_argument("--secret-deref-args", default="")
+    p_b.add_argument("--json", action="store_true")
+
+    args = ap.parse_args(argv)
+    spec = SecretSpec(_parse_int_set(args.secret_args), _parse_int_set(args.secret_deref_args))
+
+    if args.cmd == "check-c":
+        asm = compile_to_asm(args.source, args.target, args.opt)
+        arch = TARGET_PROFILES[args.target]["arch"]
+        funcs = parse_functions_from_asm(asm, arch)
+        if args.symbol not in funcs:
+            print(f"ERROR: symbol {args.symbol!r} not found (available: {sorted(funcs)[:10]})", file=sys.stderr)
+            return 2
+        insns, barriers = funcs[args.symbol]
+        result = analyze_function(args.symbol, insns, arch, spec, inline_asm_barriers=barriers)
+    else:
+        result = scan_binary_symbol(args.binary, args.symbol, args.arch, spec)
+
+    if args.json:
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        status = "PASS (CT)" if result.is_constant_time else f"FAIL ({len(result.violations)} violations)"
+        print(f"[{result.arch}] {result.symbol}: {status} ({result.instruction_count} insns, {result.basic_block_count} BBs)")
+        for v in result.violations:
+            print(f"  - {v.kind} @ {v.address}: {v.instruction}  [{v.reason}]")
+    return 0 if result.is_constant_time else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

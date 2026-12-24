@@ -1,0 +1,58 @@
+name: "zencrypt Constant-Time Gate"
+description: "Verify compiled C/ELF/Mach-O cryptography across arm64, x86_64, armv7, and i586 and emit SARIF 2.1.0."
+author: "zenusers"
+inputs:
+  config:
+    description: "Path to zencrypt.toml policy manifest (recommended for multi-symbol repos)"
+    required: false
+    default: ""
+  target:
+    description: "Single C source or compiled binary path (when config is omitted)"
+    required: false
+    default: ""
+  symbol:
+    description: "Symbol to audit (when config is omitted)"
+    required: false
+    default: ""
+  arch:
+    description: "Comma-separated ISAs: arm64,x86_64,armv7,i586"
+    required: false
+    default: "arm64,x86_64,i586"
+  opt:
+    description: "Comma-separated optimization flags"
+    required: false
+    default: "-O2,-O3"
+  secret-args:
+    description: "0-indexed secret scalar parameter indices"
+    required: false
+    default: ""
+  secret-derefs:
+    description: "0-indexed pointer-to-secret parameter indices"
+    required: false
+    default: ""
+  sarif:
+    description: "Output path for OASIS SARIF 2.1.0 report"
+    required: false
+    default: "zencrypt-ct.sarif"
+outputs:
+  sarif-file:
+    description: "Path to generated SARIF 2.1.0 file"
+    value: ${{ inputs.sarif }}
+runs:
+  using: "composite"
+  steps:
+    - name: Run zencrypt ct
+      shell: bash
+      run: |
+        export PYTHONPATH="${{ github.action_path }}:${PYTHONPATH:-}"
+        if [ -n "${{ inputs.config }}" ]; then
+          python3 -m zencrypt ct --config "${{ inputs.config }}" --sarif "${{ inputs.sarif }}"
+        else
+          python3 -m zencrypt ct "${{ inputs.target }}" \
+            --symbol "${{ inputs.symbol }}" \
+            --arch "${{ inputs.arch }}" \
+            --opt "${{ inputs.opt }}" \
+            --secret-args "${{ inputs.secret-args }}" \
+            --secret-derefs "${{ inputs.secret-derefs }}" \
+            --sarif "${{ inputs.sarif }}"
+        fi

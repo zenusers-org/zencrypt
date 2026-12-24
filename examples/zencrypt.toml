@@ -1,0 +1,18 @@
+# Example zencrypt.toml — Multi-ISA constant-time CI manifest
+
+[defaults]
+compiler = "clang"
+arch = ["arm64", "x86_64", "armv7", "i586"]
+opt = ["-O2", "-O3"]
+
+[[target]]
+file = "pqc_primitives.c"
+symbol = "mlkem_fo_cmov32_arm3_asmbar"
+secret_args = [2]
+secret_derefs = [0, 1]
+
+[[target]]
+file = "pqc_primitives.c"
+symbol = "mldsa_caddq_arm3_asmbar"
+secret_args = [0]
+secret_derefs = []
