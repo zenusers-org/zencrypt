@@ -35,7 +35,7 @@ CRYPTO_RULES: list[CryptoRule] = [
     CryptoRule(
         name="ML-KEM-1024", primitive="kem", oid="2.16.840.1.101.3.4.4.3",
         quantum_level=5, cnsa2_status="cnsa2-approved",
-        remediation="Verify binary constant-time lowering with `zencrypt ct` across target ISAs.",
+        remediation="Verify binary constant-time lowering with zencrypt ct across target ISAs.",
         symbol_re=re.compile(r"\b(?:ml_?kem_?1024|kyber1024|oqs_kem_ml_kem_1024)\b", re.I),
         source_re=re.compile(r"\b(?:ML-KEM-1024|MLKEM1024|mlkem1024|OQS_KEM_alg_ml_kem_1024)\b"),
     ),
@@ -49,7 +49,7 @@ CRYPTO_RULES: list[CryptoRule] = [
     CryptoRule(
         name="ML-DSA-87", primitive="signature", oid="2.16.840.1.101.3.4.3.19",
         quantum_level=5, cnsa2_status="cnsa2-approved",
-        remediation="Verify binary constant-time signing (`decompose`/`caddq`) with `zencrypt ct` and audit TLS IW10 flight size.",
+        remediation="Verify binary constant-time signing (decompose/caddq) with zencrypt ct and audit TLS IW10 flight size.",
         symbol_re=re.compile(r"\b(?:ml_?dsa_?87|dilithium5|pqclean_mldsa87)\b", re.I),
         source_re=re.compile(r"\b(?:ML-DSA-87|MLDSA87|mldsa87|PQCLEAN_MLDSA87)\b"),
     ),
