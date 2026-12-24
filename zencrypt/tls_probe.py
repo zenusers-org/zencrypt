@@ -184,16 +184,39 @@ def probe_endpoint(
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     t.join(timeout=3.0)
 
-    f1 = next((n for d, n in flights if d == "c2s"), 0)
-    f2 = next((n for d, n in flights if d == "s2c"), 0)
+    c2s_flights = [n for d, n in flights if d == "c2s"]
+    s2c_flights = [n for d, n in flights if d == "s2c"]
+    f1 = c2s_flights[0] if c2s_flights else 0
+    hrr = len(s2c_flights) >= 2 and s2c_flights[0] < 350
+    f2 = max(s2c_flights) if s2c_flights else 0
     meta = _parse_sclient_metadata(combined)
-    depth = max(1, meta["cert_chain_depth"]) if f2 > 0 else 0
+    ok = (
+        f1 > 0
+        and f2 >= 200
+        and meta["protocol"] is not None
+        and meta["key_exchange_group"] not in (None, "", "<NULL>")
+    )
+    depth = max(1, meta["cert_chain_depth"]) if ok else 0
+
+    # If the PQC-offered ClientHello failed (e.g. 7-byte alert or reset), test classical X25519:P-256
+    # to distinguish true unreachable/TLS1.2-only hosts from PQC ClientHello middlebox intolerance.
+    pqc_ch_intolerant = False
+    classical_fallback_ok = False
+    if not ok and groups is None and req_groups and "MLKEM" in req_groups:
+        fb = probe_endpoint(host, port, groups="X25519:P-256", sni=sni, timeout=timeout, ossl=bin_path)
+        classical_fallback_ok = bool(fb["ok"])
+        if classical_fallback_ok:
+            pqc_ch_intolerant = True
+            # Preserve the fallback handshake measurements while flagging PQC ClientHello intolerance
+            fb["pqc_client_hello_intolerant"] = True
+            fb["initial_pqc_probe_flight2_bytes"] = f2
+            fb["groups_offered"] = req_groups
+            return fb
 
     proj_cnsa2_f2 = (CNSA2_F2_BASE_1CERT + max(0, depth - 1) * CNSA2_F2_PER_EXTRA_CERT) if depth else 0
     proj_cnsa2_segs = math.ceil(proj_cnsa2_f2 / ETH_MSS_BYTES) if proj_cnsa2_f2 else 0
     proj_cnsa2_overflow = max(0, proj_cnsa2_f2 - IW10_BYTES)
 
-    ok = (f1 > 0 and f2 > 0 and meta["protocol"] is not None)
     return {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "endpoint": f"{host}:{port}",
@@ -206,6 +229,8 @@ def probe_endpoint(
         "ciphersuite": meta["ciphersuite"],
         "negotiated_group": meta["key_exchange_group"],
         "is_pqc_key_exchange": meta["is_pqc_key_exchange"],
+        "hello_retry_request": hrr,
+        "pqc_client_hello_intolerant": pqc_ch_intolerant,
         "peer_signature_type": meta["peer_signature_type"],
         "cert_chain_depth": depth,
         "flight1_client_hello_bytes": f1,
@@ -213,8 +238,8 @@ def probe_endpoint(
         "client_hello_fragments_mtu": f1 > ETH_MSS_BYTES,
         "flight2_server_auth_bytes": f2,
         "flight2_eth_segments": math.ceil(f2 / ETH_MSS_BYTES) if f2 else 0,
-        "fits_rfc6928_iw10": (0 < f2 <= IW10_BYTES),
-        "iw10_headroom_bytes": (IW10_BYTES - f2) if f2 else 0,
+        "fits_rfc6928_iw10": (0 < f2 <= IW10_BYTES) if ok else False,
+        "iw10_headroom_bytes": (IW10_BYTES - f2) if ok else 0,
         "handshake_ms": round(elapsed_ms, 2),
         "cnsa2_projection": {
             "assumed_chain_depth": depth,
