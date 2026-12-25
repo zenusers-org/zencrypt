@@ -22,6 +22,7 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://zenusers.com"
+Repository = "https://github.com/zenusers-org/zencrypt"
 
 [project.scripts]
 zencrypt = "zencrypt.cli:main"

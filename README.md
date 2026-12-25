@@ -43,7 +43,7 @@ python3 -m zencrypt scan \
 ## GitHub Actions CI
 
 ```yaml
-- uses: zenusers/zencrypt@v0.2
+- uses: zenusers-org/zencrypt@v0.2.0
   with:
     config: zencrypt.toml
     sarif: zencrypt-ct.sarif

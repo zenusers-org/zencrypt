@@ -1296,25 +1296,27 @@ def analyze_function(
 # Compiler & Binary Driver Helpers
 # =============================================================================
 
+_IS_DARWIN = sys.platform == "darwin"
+
 TARGET_PROFILES: dict[str, dict[str, Any]] = {
     "arm64": {
         "arch": "arm64",
-        "flags": ["-target", "arm64-apple-macos"],
-        "label": "AArch64 (arm64-apple-macos)",
+        "flags": ["-target", "arm64-apple-macos"] if _IS_DARWIN else ["-target", "aarch64-unknown-linux-gnu", "-ffreestanding"],
+        "label": "AArch64 (arm64-apple-macos)" if _IS_DARWIN else "AArch64 (aarch64-linux-gnu)",
     },
     "x86_64": {
         "arch": "x86_64",
-        "flags": ["-target", "x86_64-apple-macos13"],
-        "label": "x86-64 (x86_64-apple-macos13)",
+        "flags": ["-target", "x86_64-apple-macos13"] if _IS_DARWIN else ["-target", "x86_64-unknown-linux-gnu", "-ffreestanding"],
+        "label": "x86-64 (x86_64-apple-macos13)" if _IS_DARWIN else "x86-64 (x86_64-linux-gnu)",
     },
     "armv7": {
         "arch": "armv7",
-        "flags": ["-target", "armv7-unknown-linux-gnueabihf"],
+        "flags": ["-target", "armv7-unknown-linux-gnueabihf", "-ffreestanding"],
         "label": "ARMv7-A (armv7-linux-gnueabihf)",
     },
     "i586": {
         "arch": "i586",
-        "flags": ["-target", "i386-unknown-linux-gnu", "-march=i586"],
+        "flags": ["-target", "i386-unknown-linux-gnu", "-march=i586", "-ffreestanding"],
         "label": "x86 i586 (no CMOV)",
     },
 }
