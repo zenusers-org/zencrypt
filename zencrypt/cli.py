@@ -15,9 +15,11 @@ from zencrypt import __version__
 from zencrypt.barriers import ZCT_BARRIER_HEADER
 from zencrypt.cbom import scan_target_cbom
 from zencrypt.ct_analyzer import (
+    DEFAULT_TAINT_SOURCES,
     AnalysisResult,
     SecretSpec,
     analyze_function,
+    compile_rust_to_asm,
     compile_to_asm,
     detect_binary_arch,
     discover_pqc_binary_symbols,
@@ -25,6 +27,7 @@ from zencrypt.ct_analyzer import (
     scan_binary_symbol,
 )
 from zencrypt.diff import auto_diff
+from zencrypt.erasure import scan_binary_erasure
 from zencrypt.init_repo import GITHUB_WORKFLOW_TEMPLATE, discover_repo_targets, render_zencrypt_toml
 from zencrypt.report import render_readiness_dossier
 from zencrypt.sarif import build_sarif
@@ -65,9 +68,32 @@ def _run_ct_job(
     spec: SecretSpec,
     compilers: list[str],
     extra_flags: list[str],
+    strict_indirect_calls: bool = False,
 ) -> list[AnalysisResult]:
     results: list[AnalysisResult] = []
-    if target.suffix in (".c", ".cc", ".cpp"):
+    if target.suffix == ".rs":
+        rs_comps = [c if "rustc" in Path(c).name else "rustc" for c in compilers] or ["rustc"]
+        for comp in dict.fromkeys(rs_comps):
+            for arch in archs:
+                for opt in opts:
+                    asm = compile_rust_to_asm(target, arch, opt, compiler=comp, extra_flags=extra_flags)
+                    funcs = parse_functions_from_asm(asm, arch)
+                    matched_sym = symbol if symbol in funcs else next((k for k in funcs if symbol in k), None)
+                    if not matched_sym:
+                        raise KeyError(f"Symbol {symbol!r} not found in {target} ({comp} {arch} {opt})")
+                    ins, bar = funcs[matched_sym]
+                    results.append(
+                        analyze_function(
+                            f"{symbol}[rustc:{opt}]",
+                            ins,
+                            arch,
+                            spec,
+                            inline_asm_barriers=bar,
+                            callee_table=funcs,
+                            strict_indirect_calls=strict_indirect_calls,
+                        )
+                    )
+    elif target.suffix in (".c", ".cc", ".cpp"):
         for comp in compilers:
             comp_tag = f"{Path(comp).name}:" if len(compilers) > 1 else ""
             for arch in archs:
@@ -85,11 +111,12 @@ def _run_ct_job(
                             spec,
                             inline_asm_barriers=bar,
                             callee_table=funcs,
+                            strict_indirect_calls=strict_indirect_calls,
                         )
                     )
     else:
         arch = archs[0] if archs else "auto"
-        results.append(scan_binary_symbol(target, symbol, arch, spec))
+        results.append(scan_binary_symbol(target, symbol, arch, spec, strict_indirect_calls=strict_indirect_calls))
     return results
 
 
@@ -154,16 +181,20 @@ def cmd_ct(args: argparse.Namespace) -> int:
         if not t_path.exists():
             print(f"zencrypt ct: file not found: {t_path}", file=sys.stderr)
             return 2
-        taint_srcs = frozenset(x.strip() for x in args.taint_sources.split(",") if x.strip())
+        raw_ts = args.taint_sources.strip()
+        if raw_ts.lower() == "auto":
+            taint_srcs = DEFAULT_TAINT_SOURCES
+        else:
+            taint_srcs = frozenset(x.strip() for x in raw_ts.split(",") if x.strip())
         sec_fields = _parse_field_set(args.secret_fields)
         spec = SecretSpec(_parse_int_set(args.secret_args), _parse_int_set(args.secret_derefs), taint_srcs, sec_fields)
         archs = [a.strip() for a in args.arch.split(",") if a.strip()]
         if archs == ["auto"]:
-            archs = ["arm64"] if t_path.suffix in (".c", ".cc", ".cpp") else [detect_binary_arch(t_path) or "arm64"]
+            archs = ["arm64"] if t_path.suffix in (".c", ".cc", ".cpp", ".rs") else [detect_binary_arch(t_path) or "arm64"]
         opts = [o if o.startswith("-") else f"-{o}" for o in (x.strip() for x in args.opt.split(",") if x.strip())]
         compilers = _normalize_compilers(args.compiler)
         extra = [x for inc in (args.include or []) for x in ("-I", inc)] + [f"-D{d}" for d in (args.define or [])]
-        results = _run_ct_job(t_path, args.symbol, archs, opts, spec, compilers, extra)
+        results = _run_ct_job(t_path, args.symbol, archs, opts, spec, compilers, extra, strict_indirect_calls=getattr(args, "strict_indirect_calls", False))
         for ar in results:
             uri_map[ar.symbol] = str(t_path)
 
@@ -174,18 +205,28 @@ def cmd_ct(args: argparse.Namespace) -> int:
     if args.out:
         Path(args.out).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
+    any_missing = any(not r.symbol_found for r in results)
     any_fail = any(not r.is_constant_time for r in results)
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
         for r in results:
+            if not r.symbol_found:
+                print(
+                    f"[zencrypt ct] ERROR: symbol {r.symbol!r} not found or stripped binary (0 instructions disassembled; check `nm` / `-g` / unstripped build)",
+                    file=sys.stderr,
+                )
+                continue
             status = "PASS" if r.is_constant_time else f"FAIL ({len(r.violations)} violation(s))"
-            print(f"[zencrypt ct] {r.symbol:38s} arch={r.arch:7s} insns={r.instruction_count:4d} -> {status}")
+            note = f"  [note: {r.indirect_calls_with_secret} indirect call(s) with secret args]" if (r.indirect_calls_with_secret and r.is_constant_time) else ""
+            print(f"[zencrypt ct] {r.symbol:38s} arch={r.arch:7s} insns={r.instruction_count:4d} -> {status}{note}")
             for v in r.violations[:3]:
                 loc = f" [{v.source_file}:{v.source_line}]" if v.source_line > 0 else ""
                 print(f"    ! {v.kind:9s} {v.instruction}{loc}  ({v.reason})")
                 if v.remediation:
                     print(f"      Fix: {v.remediation}")
+    if any_missing:
+        return 2
     return 1 if any_fail else 0
 
 
@@ -429,6 +470,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "zencrypt_version": __version__,
         "clang": clang_bin,
         "gcc": shutil.which("gcc"),
+        "rustc": shutil.which("rustc"),
         "objdump": shutil.which("objdump"),
         "nm": shutil.which("nm"),
         "otool": shutil.which("otool"),
@@ -439,6 +481,42 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     }
     print(json.dumps(checks, indent=2))
     return 0
+
+
+
+def cmd_erase(args: argparse.Namespace) -> int:
+    t_path = Path(args.target)
+    if not t_path.exists():
+        print(f"zencrypt erase: file not found: {t_path}", file=sys.stderr)
+        return 2
+    raw_ts = args.taint_sources.strip()
+    taint_srcs = (
+        DEFAULT_TAINT_SOURCES | frozenset({"high_input", "get_secret"})
+        if raw_ts.lower() == "auto"
+        else frozenset(x.strip() for x in raw_ts.split(",") if x.strip())
+    )
+    res = scan_binary_erasure(t_path, args.symbol, args.arch, taint_source_prefixes=taint_srcs)
+    if args.out:
+        Path(args.out).write_text(json.dumps(res.to_dict(), indent=2) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2))
+    elif not res.symbol_found:
+        print(
+            f"[zencrypt erase] ERROR: symbol {args.symbol!r} not found or stripped binary ({t_path})",
+            file=sys.stderr,
+        )
+        return 2
+    else:
+        status = "PASS (ERASED)" if res.is_erased else f"FAIL ({len(res.violations)} violation(s))"
+        print(
+            f"[zencrypt erase] {res.symbol:34s} arch={res.arch:7s} "
+            f"tracked={res.secret_bytes_tracked}B erased={res.secret_bytes_erased}B -> {status}"
+        )
+        for v in res.violations:
+            print(f"    ! {v.kind:14s} @ {v.address} {v.instruction}  ({v.reason})")
+    if not res.symbol_found:
+        return 2
+    return 0 if res.is_erased else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -460,11 +538,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_ct.add_argument("--secret-args", default="", help="0-indexed secret scalar parameter indices")
     p_ct.add_argument("--secret-derefs", default="", help="0-indexed secret pointer-deref parameter indices")
     p_ct.add_argument("--secret-fields", default="", help="Struct pointer-to-secret fields as arg:offset (e.g. 1:8)")
+    p_ct.add_argument("--strict-indirect-calls", action="store_true", help="Fail with CT-CALL when secret arguments cross unresolved indirect/vtable calls")
     p_ct.add_argument("--taint-sources", default="", help="Comma-separated secret-producing function prefixes (e.g. RAND_bytes,getrandom)")
     p_ct.add_argument("--sarif", default="", help="Write OASIS SARIF 2.1.0 report with DWARF line attribution")
     p_ct.add_argument("--out", default="", help="Write JSON results to file")
     p_ct.add_argument("--json", action="store_true", help="Print JSON to stdout")
     p_ct.set_defaults(func=cmd_ct)
+
+    p_er = sub.add_parser("erase", help="Verify secret buffers & stack spills are erased before return (CWE-14)")
+    p_er.add_argument("target", help="ELF or Mach-O binary to verify")
+    p_er.add_argument("--symbol", required=True, help="Target function symbol")
+    p_er.add_argument("--arch", default="auto", choices=("auto", "arm64", "x86_64", "armv7", "i586", "riscv64"))
+    p_er.add_argument("--taint-sources", default="auto", help="Comma-separated secret-source prefixes or auto")
+    p_er.add_argument("--out", default="", help="Write JSON report")
+    p_er.add_argument("--json", action="store_true")
+    p_er.set_defaults(func=cmd_erase)
 
     p_tls = sub.add_parser("tls", help="Concurrently probe live TLS 1.3 endpoints for PQC KEMs, leaf certs, and CNSA 2.0 IW10 cliff")
     p_tls.add_argument("endpoints", nargs="*", help="Target host[:port] endpoint(s)")

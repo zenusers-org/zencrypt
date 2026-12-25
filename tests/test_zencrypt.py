@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import platform
+import shutil
+import subprocess
 from pathlib import Path
 import struct
 import subprocess
@@ -490,6 +493,117 @@ outer_ctx:
         )
         self.assertFalse(r_ctx.is_constant_time, "Expected inline secret struct field (+4) to propagate into callee")
         self.assertEqual(r_ctx.violations[0].kind, "CT-MEM")
+
+    def test_fp_variable_latency_div_caught_on_arm64_and_x86_64(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "fp_div.c"
+            src.write_text(
+                "#include <stdint.h>\n"
+                "double fp_secret_div(uint32_t s) { return 1000003.0 / (double)(s | 1u); }\n"
+                "double fp_public_div(uint32_t pub, uint32_t s) { return (1000003.0 / (double)(pub | 1u)) + (double)(s & 1u); }\n",
+                encoding="utf-8",
+            )
+            for arch in ("arm64", "x86_64"):
+                asm = compile_to_asm(src, arch, "-O2")
+                funcs = parse_functions_from_asm(asm, arch)
+                r_bad = analyze_function("fp_secret_div", funcs["fp_secret_div"][0], arch, SecretSpec(secret_args=frozenset({0})))
+                self.assertFalse(r_bad.is_constant_time, f"Expected FP variable-latency div caught on {arch}")
+                self.assertEqual(r_bad.violations[0].kind, "CT-DIV")
+                r_ok = analyze_function("fp_public_div", funcs["fp_public_div"][0], arch, SecretSpec(secret_args=frozenset({1})))
+                self.assertTrue(r_ok.is_constant_time, f"Public FP div must pass on {arch}: {r_ok.violations}")
+
+
+
+    def test_strict_indirect_call_and_stripped_binary_diagnostic(self) -> None:
+        from zencrypt.ct_analyzer import SecretSpec, analyze_function, parse_functions_from_asm, scan_binary_symbol
+        from zencrypt.cli import main as cli_main
+
+        asm = """
+.globl vtable_call_secret
+vtable_call_secret:
+    callq *%rsi
+    retq
+"""
+        funcs = parse_functions_from_asm(asm, "x86_64")
+        ins, bar = funcs["vtable_call_secret"]
+        res_default = analyze_function("vtable_call_secret", ins, "x86_64", SecretSpec(secret_args=frozenset({0})))
+        self.assertTrue(res_default.is_constant_time)
+        self.assertEqual(res_default.indirect_calls_with_secret, 1)
+
+        res_strict = analyze_function(
+            "vtable_call_secret", ins, "x86_64", SecretSpec(secret_args=frozenset({0})), strict_indirect_calls=True
+        )
+        self.assertFalse(res_strict.is_constant_time)
+        self.assertTrue(any(v.kind == "CT-CALL" for v in res_strict.violations))
+
+        # Missing symbol / stripped binary must return symbol_found=False & CLI exit code 2 (never silent PASS)
+        with tempfile.TemporaryDirectory() as td:
+            cfile = Path(td) / "tiny.c"
+            obj = Path(td) / "tiny.o"
+            cfile.write_text("int foo(int x) { return x + 1; }\n", encoding="utf-8")
+            subprocess.run(["clang", "-c", str(cfile), "-o", str(obj)], check=True)
+            res_miss = scan_binary_symbol(obj, "does_not_exist_sym", "auto", SecretSpec(secret_args=frozenset({0})))
+            self.assertFalse(res_miss.symbol_found)
+            self.assertFalse(res_miss.is_constant_time)
+            rc = cli_main(["ct", str(obj), "--symbol", "does_not_exist_sym", "--secret-args", "0"])
+            self.assertEqual(rc, 2)
+
+    def test_cwe14_secret_erasure_detects_dse_and_passes_explicit_zeroize(self) -> None:
+        from zencrypt.erasure import analyze_secret_erasure
+        from zencrypt.ct_analyzer import parse_functions_from_asm
+
+        dse_asm = """
+.globl check_pw_dse
+check_pw_dse:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $48, %rsp
+    leaq -32(%rbp), %rdi
+    callq high_input_32
+    leaveq
+    retq
+"""
+        clean_asm = """
+.globl check_pw_clean
+check_pw_clean:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $48, %rsp
+    leaq -32(%rbp), %rdi
+    callq high_input_32
+    leaq -32(%rbp), %rdi
+    movl $32, %esi
+    callq explicit_bzero
+    leaveq
+    retq
+"""
+        f_dse = parse_functions_from_asm(dse_asm, "x86_64")["check_pw_dse"][0]
+        r_dse = analyze_secret_erasure("check_pw_dse", f_dse, "x86_64")
+        self.assertFalse(r_dse.is_erased)
+        self.assertEqual(r_dse.unerased_buffer_bytes, 32)
+        self.assertTrue(any(v.kind == "CT-ERASE-DSE" for v in r_dse.violations))
+
+        f_clean = parse_functions_from_asm(clean_asm, "x86_64")["check_pw_clean"][0]
+        r_clean = analyze_secret_erasure("check_pw_clean", f_clean, "x86_64")
+        self.assertTrue(r_clean.is_erased)
+        self.assertEqual(r_clean.secret_bytes_erased, 32)
+
+    def test_rustc_emit_asm_catches_div_and_fp_div_when_installed(self) -> None:
+        if not shutil.which("rustc"):
+            self.skipTest("rustc not installed")
+        from zencrypt.cli import main as cli_main
+        with tempfile.TemporaryDirectory() as td:
+            rs = Path(td) / "probe.rs"
+            rs.write_text(
+                "#[no_mangle]\npub extern \"C\" fn rs_fp_leak(s: u32) -> f64 { 7.0f64 / ((s | 1) as f64) }\n"
+                "#[no_mangle]\npub extern \"C\" fn rs_ct_add(a: u32, b: u32) -> u32 { a.wrapping_add(b) }\n",
+                encoding="utf-8",
+            )
+            arch = "arm64" if platform.machine() in ("arm64", "aarch64") else "x86_64"
+            rc_bad = cli_main(["ct", str(rs), "--symbol", "rs_fp_leak", "--arch", arch, "--opt", "-O3", "--secret-args", "0"])
+            self.assertEqual(rc_bad, 1)
+            rc_ok = cli_main(["ct", str(rs), "--symbol", "rs_ct_add", "--arch", arch, "--opt", "-O3", "--secret-args", "0"])
+            self.assertEqual(rc_ok, 0)
 
 
 if __name__ == "__main__":

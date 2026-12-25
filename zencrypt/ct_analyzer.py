@@ -87,15 +87,19 @@ class AnalysisResult:
     stack_spills: int = 0
     return_is_secret: bool = False
     return_is_ptr_secret: bool = False
+    symbol_found: bool = True
+    indirect_calls_with_secret: int = 0
 
     @property
     def is_constant_time(self) -> bool:
-        return len(self.violations) == 0
+        return self.symbol_found and len(self.violations) == 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "symbol": self.symbol,
             "arch": self.arch,
+            "symbol_found": self.symbol_found,
+            "indirect_calls_with_secret": self.indirect_calls_with_secret,
             "is_constant_time": self.is_constant_time,
             "instruction_count": self.instruction_count,
             "basic_block_count": self.basic_block_count,
@@ -522,7 +526,7 @@ ARM64_COND_BRANCHES = {
     "b.vs", "b.vc", "b.hi", "b.ls", "b.ge", "b.lt", "b.gt", "b.le",
 }
 ARM64_SELECT_OPS = {"csel", "cset", "csetm", "csinc", "csinv", "csneg", "cinc", "cinv", "cneg", "ccmp", "ccmn"}
-ARM64_DIV_OPS = {"udiv", "sdiv"}
+ARM64_DIV_OPS = {"udiv", "sdiv", "fdiv", "fsqrt"}
 ARM64_LOAD_OPS = {"ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrsw", "ldur", "ldurb", "ldurh", "ldp", "ld1", "ldnp"}
 ARM64_STORE_OPS = {"str", "strb", "strh", "stur", "sturb", "sturh", "stp", "st1", "stnp"}
 ARM64_FLAG_ONLY = {"cmp", "cmn", "tst", "fcmp"}
@@ -532,11 +536,15 @@ X86_COND_BRANCHES = {
     "js", "jns", "jo", "jno", "jp", "jnp", "jc", "jnc", "jcxz", "jecxz", "jrcxz",
 }
 X86_DIV_OPS = {"div", "divb", "divw", "divl", "divq", "idiv", "idivb", "idivw", "idivl", "idivq"}
+X86_FP_DIV_OPS = {
+    "divss", "divsd", "divps", "divpd", "vdivss", "vdivsd", "vdivps", "vdivpd",
+    "sqrtss", "sqrtsd", "sqrtps", "sqrtpd", "vsqrtss", "vsqrtsd", "vsqrtps", "vsqrtpd",
+}
 X86_CMP_OPS = {"cmp", "cmpb", "cmpw", "cmpl", "cmpq", "test", "testb", "testw", "testl", "testq"}
 
 ARMV7_COND_CODES = ("eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le")
 ARMV7_COND_BRANCHES = {f"b{c}" for c in ARMV7_COND_CODES} | {f"bx{c}" for c in ARMV7_COND_CODES} | {"cbz", "cbnz"}
-ARMV7_DIV_OPS = {"udiv", "sdiv"}
+ARMV7_DIV_OPS = {"udiv", "sdiv", "vdiv", "vsqrt"}
 ARMV7_DIV_HELPERS = {"__aeabi_uidiv", "__aeabi_idiv", "__aeabi_uidivmod", "__aeabi_idivmod", "__udivsi3", "__divsi3"}
 
 RISCV_COND_BRANCHES = {
@@ -544,7 +552,7 @@ RISCV_COND_BRANCHES = {
     "beqz", "bnez", "bltz", "bgez", "blez", "bgtz",
     "bgt", "ble", "bgtu", "bleu",
 }
-RISCV_DIV_OPS = {"div", "divu", "divw", "divuw", "rem", "remu", "remw", "remuw"}
+RISCV_DIV_OPS = {"div", "divu", "divw", "divuw", "rem", "remu", "remw", "remuw", "fdiv.s", "fdiv.d", "fsqrt.s", "fsqrt.d"}
 RISCV_LOAD_OPS = {"lb", "lh", "lw", "ld", "lbu", "lhu", "lwu", "flw", "fld"}
 RISCV_STORE_OPS = {"sb", "sh", "sw", "sd", "fsw", "fsd"}
 RISCV_SELECT_OPS = {"czero.eqz", "czero.nez"}
@@ -1133,6 +1141,32 @@ def _step_x86(
             t = [r for r in extract_x86_regs(ops[0]) if r in sec]
             if t and record_violations:
                 violations.append(Violation("CT-BRANCH", ins.raw, m, ins.address, "Indirect call through tainted register", t))
+        return esp_delta
+
+    # Variable-latency FP division / square-root (e.g. divsd/vdivsd/sqrtsd — FN-DSA/Falcon timing)
+    if m in X86_FP_DIV_OPS and len(ops) >= 2:
+        if record_violations:
+            counters["div_total"] += 1
+        dst_r = norm_x86_reg(ops[-1])
+        tainted: list[str] = []
+        for op in ops:
+            for r in extract_x86_regs(op):
+                if r in sec and r not in tainted:
+                    tainted.append(r)
+            if _is_x86_mem(op):
+                slot = _mem_slot_key(op, arch, esp_delta)
+                if slot and (slot in sec or _slot_in_ranges(slot, sranges)):
+                    tainted.append(slot)
+        if tainted and record_violations:
+            violations.append(
+                Violation("CT-DIV", ins.raw, m, ins.address, f"Variable-latency floating-point {m} on secret operand", tainted)
+            )
+        if dst_r:
+            if tainted:
+                sec.add(dst_r)
+                ptr_sec.discard(dst_r)
+            else:
+                sec.discard(dst_r)
         return esp_delta
 
     # Variable-latency division (div/idiv uses implicit rax/rdx + operand)
@@ -1856,6 +1890,24 @@ def _step_riscv64(
 _OBJDUMP_ANGLE_SYM_RE = re.compile(r"<([A-Za-z_.$@?][A-Za-z0-9_.$@?]*)>")
 
 
+
+def _is_register_indirect_call(ins: Instruction, arch: str) -> bool:
+    m = ins.mnemonic
+    ops = ins.operands
+    if arch == "arm64":
+        return m == "blr"
+    if arch == "armv7":
+        return m == "blx" and bool(ops) and norm_armv7_reg(ops[0]) is not None
+    if arch == "riscv64":
+        return m == "jalr" and bool(ops) and ops[-1].strip().lower() not in ("ra", "x1", "zero", "x0")
+    if arch in ("x86_64", "i586") and m in ("call", "callq", "calll") and ops and ops[0].startswith("*"):
+        # Exclude PIC GOT calls `call *0x...(%rip)`
+        if "%rip" in ops[0].lower():
+            return False
+        return True
+    return False
+
+
 def _extract_raw_call_symbol(ins: Instruction, arch: str) -> str | None:
     """Extract called symbol name from either .s assembly operands or objdump <sym> annotations."""
     m = ins.mnemonic
@@ -1967,12 +2019,13 @@ def analyze_function(
     *,
     inline_asm_barriers: int = 0,
     callee_table: dict[str, tuple[list[Instruction], int]] | None = None,
+    strict_indirect_calls: bool = False,
     _call_stack: frozenset[str] = frozenset(),
 ) -> AnalysisResult:
     """Run fixpoint CFG secret-taint analysis (with inter-procedural call-graph & taint-source seeding)."""
     blocks, succs = _build_cfg(insns, arch)
     if not blocks:
-        return AnalysisResult(symbol, arch, 0, 0, 0, 0, 0, [], inline_asm_barriers, 0)
+        return AnalysisResult(symbol, arch, 0, 0, 0, 0, 0, [], inline_asm_barriers, 0, symbol_found=False)
 
     init_sec, init_ptr = _initial_taint(arch, spec, insns)
     n_bb = len(blocks)
@@ -2058,6 +2111,27 @@ def analyze_function(
             else:
                 esp_d = _step_x86(ins, arch, s, p, record, violations, counters, esp_d, amap, sranges, fmap, ifmap)
 
+            # Register-indirect call boundary check (vtable / function-pointer calls with secret args)
+            if record and _is_register_indirect_call(ins, arch):
+                t_args = [r for r in abi_regs if r in s or r in p]
+                if t_args:
+                    counters["indirect_calls_with_secret"] = counters.get("indirect_calls_with_secret", 0) + 1
+                    if strict_indirect_calls:
+                        violations.append(
+                            Violation(
+                                "CT-CALL",
+                                ins.raw,
+                                ins.mnemonic,
+                                ins.address,
+                                f"Secret argument(s) {t_args} crossed unresolved indirect call {ins.raw}",
+                                t_args,
+                                ins.source_file,
+                                ins.source_line,
+                                ins.source_col,
+                                "Devirtualize or statically audit all target implementations of this function pointer / vtable call.",
+                            )
+                        )
+
             # Taint-source call seeding (e.g. RAND_bytes, getrandom, high_input_N)
             raw_callee = _extract_raw_call_symbol(ins, arch)
             if raw_callee and taint_prefixes:
@@ -2127,6 +2201,7 @@ def analyze_function(
                                 ),
                                 inline_asm_barriers=c_bar,
                                 callee_table=callee_table,
+                                strict_indirect_calls=strict_indirect_calls,
                                 _call_stack=_call_stack | {symbol.split("[", 1)[0]},
                             )
                         sub_res = interproc_cache[cache_key]
@@ -2237,6 +2312,8 @@ def analyze_function(
         stack_spills=counters["stack_spills"],
         return_is_secret=ret_is_sec,
         return_is_ptr_secret=ret_is_ptr,
+        symbol_found=True,
+        indirect_calls_with_secret=counters.get("indirect_calls_with_secret", 0),
     )
 
 
@@ -2273,6 +2350,53 @@ TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "label": "RISC-V 64 (riscv64-linux-gnu)",
     },
 }
+
+DEFAULT_TAINT_SOURCES: frozenset[str] = frozenset({
+    "rand_bytes", "getrandom", "arc4random_buf", "bcryptgenrandom",
+    "secrandomcopybytes", "sodium_randombytes", "randombytes",
+})
+
+RUST_TARGET_TRIPLES: dict[str, str] = {
+    "arm64": "aarch64-apple-darwin" if _IS_DARWIN else "aarch64-unknown-linux-gnu",
+    "x86_64": "x86_64-apple-darwin" if _IS_DARWIN else "x86_64-unknown-linux-gnu",
+    "armv7": "armv7-unknown-linux-gnueabihf",
+    "i586": "i586-unknown-linux-gnu",
+    "riscv64": "riscv64gc-unknown-linux-gnu",
+}
+
+
+def compile_rust_to_asm(
+    source_path: Path,
+    target_key: str,
+    opt_flag: str = "-O3",
+    *,
+    compiler: str = "rustc",
+    extra_flags: Iterable[str] = (),
+    debug_lines: bool = True,
+) -> str:
+    """Compile a Rust source file to target assembly via `rustc --emit=asm`."""
+    opt_lvl = opt_flag.lstrip("-").lstrip("O") or "3"
+    if opt_lvl not in ("0", "1", "2", "3", "s", "z"):
+        opt_lvl = "3"
+    triple = RUST_TARGET_TRIPLES.get(target_key)
+    cmd = [
+        compiler,
+        "--crate-type=lib",
+        f"-Copt-level={opt_lvl}",
+        "--emit=asm",
+        "-o",
+        "-",
+    ]
+    if target_key in ("x86_64", "i586"):
+        cmd.append("-Cllvm-args=-x86-asm-syntax=att")
+    if triple:
+        cmd.extend(["--target", triple])
+    if debug_lines:
+        cmd.append("-Cdebuginfo=1")
+    cmd.extend(list(extra_flags))
+    cmd.append(str(source_path))
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return res.stdout
 
 
 def detect_binary_arch(binary_path: Path) -> str | None:
@@ -2381,6 +2505,7 @@ def scan_binary_symbol(
     *,
     interproc: bool = True,
     max_call_depth: int = 3,
+    strict_indirect_calls: bool = False,
 ) -> AnalysisResult:
     resolved_arch = detect_binary_arch(binary_path) if arch == "auto" else arch
     if not resolved_arch:
@@ -2420,7 +2545,7 @@ def scan_binary_symbol(
         if len(all_funcs) > 1:
             callee_table = {k: (v, 0) for k, v in all_funcs.items()}
 
-    return analyze_function(symbol, insns, resolved_arch, spec, callee_table=callee_table)
+    return analyze_function(symbol, insns, resolved_arch, spec, callee_table=callee_table, strict_indirect_calls=strict_indirect_calls)
 
 
 _AUTO_PQC_INCLUDE_RE = re.compile(
