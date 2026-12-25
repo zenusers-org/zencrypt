@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""zencrypt-ct v0.1 — Multi-ISA Static Binary & Assembly Constant-Time Verifier.
+"""zencrypt-ct — Multi-ISA Static Binary & Assembly Constant-Time Verifier.
 
 Stdlib-only Apache-2.0 analyzer implementing intra-procedural CFG fixpoint
-secret-taint propagation across four real architectures:
-  - arm64  (AArch64 Mach-O / ELF assembly and objdump disassembly)
-  - x86_64 (x86-64 AT&T assembly and objdump disassembly)
-  - armv7  (32-bit ARM / Thumb-2 ELF assembly)
-  - i586   (32-bit x86 without CMOV, cdecl stack ABI)
+secret-taint propagation across five real architectures:
+  - arm64   (AArch64 Mach-O / ELF assembly and objdump disassembly)
+  - x86_64  (x86-64 AT&T assembly and objdump disassembly)
+  - armv7   (32-bit ARM / Thumb-2 ELF assembly)
+  - i586    (32-bit x86 without CMOV, cdecl stack ABI)
+  - riscv64 (RV64GC + Zicond ELF assembly and objdump disassembly)
 
 Detects deterministic ISA-level constant-time violations (zero ML heuristics):
   - CT-BRANCH : secret-dependent conditional branch or conditional return
@@ -24,9 +25,12 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 from typing import Any, Iterable
+
+from zencrypt.barriers import remediation_for_violation
 
 # =============================================================================
 # Data structures
@@ -47,6 +51,9 @@ class Instruction:
     operands: list[str]
     address: str = ""
     block_label: str = ""
+    source_file: str = ""
+    source_line: int = 0
+    source_col: int = 0
 
 
 @dataclass
@@ -57,6 +64,10 @@ class Violation:
     address: str
     reason: str
     tainted_inputs: list[str]
+    source_file: str = ""
+    source_line: int = 0
+    source_col: int = 0
+    remediation: str = ""
 
 
 @dataclass
@@ -100,6 +111,10 @@ class AnalysisResult:
                     "address": v.address,
                     "reason": v.reason,
                     "tainted_inputs": v.tainted_inputs,
+                    "source_file": v.source_file,
+                    "source_line": v.source_line,
+                    "source_col": v.source_col,
+                    "remediation": v.remediation,
                 }
                 for v in self.violations
             ],
@@ -239,6 +254,49 @@ def extract_armv7_regs(expr: str) -> list[str]:
     return out
 
 
+# --- RISC-V 64 (RV64GC + Zicond) register normalization ---
+RISCV_REG_MAP: dict[str, str] = {f"x{i}": f"x{i}" for i in range(32)}
+RISCV_REG_MAP.update({
+    "zero": "x0", "ra": "x1", "sp": "x2", "gp": "x3", "tp": "x4",
+    "t0": "x5", "t1": "x6", "t2": "x7",
+    "s0": "x8", "fp": "x8", "s1": "x9",
+    "a0": "x10", "a1": "x11", "a2": "x12", "a3": "x13",
+    "a4": "x14", "a5": "x15", "a6": "x16", "a7": "x17",
+    "s2": "x18", "s3": "x19", "s4": "x20", "s5": "x21",
+    "s6": "x22", "s7": "x23", "s8": "x24", "s9": "x25",
+    "s10": "x26", "s11": "x27",
+    "t3": "x28", "t4": "x29", "t5": "x30", "t6": "x31",
+})
+for _i in range(32):
+    RISCV_REG_MAP[f"f{_i}"] = f"f{_i}"
+for _i, _nm in enumerate(
+    ["ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7",
+     "fs0", "fs1", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5",
+     "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7",
+     "fs8", "fs9", "fs10", "fs11", "ft8", "ft9", "ft10", "ft11"]
+):
+    RISCV_REG_MAP[_nm] = f"f{_i}"
+
+RISCV_REG_RE = re.compile(
+    r"\b(x(?:3[01]|[12]?[0-9])|f(?:3[01]|[12]?[0-9])|zero|ra|sp|gp|tp|fp|"
+    r"s1[01]|s[0-9]|a[0-7]|t[0-6]|ft1[01]|ft[0-9]|fs1[01]|fs[0-9]|fa[0-7])\b",
+    re.I,
+)
+
+
+def norm_riscv_reg(tok: str) -> str | None:
+    return RISCV_REG_MAP.get(tok.strip().lower())
+
+
+def extract_riscv_regs(expr: str) -> list[str]:
+    out: list[str] = []
+    for m in RISCV_REG_RE.finditer(expr):
+        r = RISCV_REG_MAP.get(m.group(1).lower())
+        if r and r != "x0":
+            out.append(r)
+    return out
+
+
 # =============================================================================
 # Assembly & objdump parser
 # =============================================================================
@@ -266,6 +324,11 @@ def strip_comment(line: str, arch: str) -> str:
         idx2 = line.find("//")
         if idx2 >= 0:
             line = line[:idx2]
+    elif arch == "riscv64":
+        for marker in ("#", "//", ";"):
+            idx = line.find(marker)
+            if idx >= 0:
+                line = line[:idx]
     else:
         for marker in ("##", "#", ";"):
             idx = line.find(marker)
@@ -274,14 +337,26 @@ def strip_comment(line: str, arch: str) -> str:
     return line.strip()
 
 
+_FILE_DIR_RE = re.compile(r'^\.file\s+(\d+)\s+"([^"]+)"(?:\s+"([^"]+)")?')
+_LOC_DIR_RE = re.compile(r"^\.loc\s+(\d+)\s+(\d+)(?:\s+(\d+))?")
+
+
 def parse_functions_from_asm(asm_text: str, arch: str) -> dict[str, tuple[list[Instruction], int]]:
-    """Parse compiler-emitted .s assembly into {func_name: (instructions, asm_barriers)}."""
+    """Parse compiler-emitted .s assembly into {func_name: (instructions, asm_barriers)}.
+
+    Preserves DWARF `.file` / `.loc` source coordinates when `-gline-tables-only`
+    or `-g` is enabled without letting debug labels split functions.
+    """
     funcs: dict[str, tuple[list[Instruction], int]] = {}
     cur_func: str | None = None
     cur_insns: list[Instruction] = []
     cur_block = "entry"
     cur_barriers = 0
     in_text = True
+    file_table: dict[int, str] = {}
+    cur_src_file = ""
+    cur_src_line = 0
+    cur_src_col = 0
 
     def flush() -> None:
         nonlocal cur_func, cur_insns, cur_barriers
@@ -299,10 +374,30 @@ def parse_functions_from_asm(asm_text: str, arch: str) -> dict[str, tuple[list[I
         stripped_raw = raw_line.strip()
         if not stripped_raw:
             continue
+        # Parse DWARF .file and .loc directives before stripping comments
+        m_file = _FILE_DIR_RE.match(stripped_raw)
+        if m_file:
+            fid = int(m_file.group(1))
+            if m_file.group(3):
+                file_table[fid] = m_file.group(3)
+            else:
+                file_table[fid] = m_file.group(2)
+            continue
+        m_loc = _LOC_DIR_RE.match(stripped_raw)
+        if m_loc:
+            fid = int(m_loc.group(1))
+            cur_src_file = file_table.get(fid, cur_src_file)
+            cur_src_line = int(m_loc.group(2))
+            cur_src_col = int(m_loc.group(3)) if m_loc.group(3) else 0
+            continue
+
         if stripped_raw.startswith(".section") or stripped_raw in (".text", ".data", ".rodata", ".bss"):
             if any(k in stripped_raw for k in ("__TEXT,__text", ".text")):
                 in_text = True
-            elif any(k in stripped_raw for k in ("__const", "__literal", ".rodata", ".data", ".bss", "cstring")):
+            elif any(
+                k in stripped_raw
+                for k in ("__const", "__literal", "__DWARF", ".debug", ".rodata", ".data", ".bss", "cstring", ".note", ".eh_frame")
+            ):
                 flush()
                 in_text = False
             continue
@@ -321,11 +416,16 @@ def parse_functions_from_asm(asm_text: str, arch: str) -> dict[str, tuple[list[I
         if m_lbl:
             lbl = m_lbl.group(1)
             is_local = (
-                lbl.startswith((".L", "LBB", "Lloh", "Ltmp", "Lfunc_end", "lCPI", "LCPI"))
+                lbl.startswith(
+                    (
+                        ".L", "LBB", "Lloh", "Ltmp", "Lfunc_begin", "Lfunc_end",
+                        "Ldebug_", "Lsection_", "Lset", "Lline_", "lCPI", "LCPI",
+                    )
+                )
                 or bool(re.fullmatch(r"L[0-9_]+", lbl))
             )
             if is_local:
-                if cur_func:
+                if cur_func and not lbl.startswith(("Ltmp", "Lfunc_begin", "Lfunc_end", "Ldebug_", ".Ltmp", ".Lfunc_")):
                     cur_block = lbl
             else:
                 flush()
@@ -333,6 +433,8 @@ def parse_functions_from_asm(asm_text: str, arch: str) -> dict[str, tuple[list[I
                 cur_block = "entry"
                 cur_insns = []
                 cur_barriers = 0
+                cur_src_line = 0
+                cur_src_col = 0
             continue
 
         # Skip assembler directives.
@@ -352,6 +454,9 @@ def parse_functions_from_asm(asm_text: str, arch: str) -> dict[str, tuple[list[I
                 operands=ops,
                 address=f"#{len(cur_insns)}",
                 block_label=cur_block,
+                source_file=cur_src_file,
+                source_line=cur_src_line,
+                source_col=cur_src_col,
             )
         )
 
@@ -429,9 +534,19 @@ ARMV7_COND_BRANCHES = {f"b{c}" for c in ARMV7_COND_CODES} | {f"bx{c}" for c in A
 ARMV7_DIV_OPS = {"udiv", "sdiv"}
 ARMV7_DIV_HELPERS = {"__aeabi_uidiv", "__aeabi_idiv", "__aeabi_uidivmod", "__aeabi_idivmod", "__udivsi3", "__divsi3"}
 
+RISCV_COND_BRANCHES = {
+    "beq", "bne", "blt", "bge", "bltu", "bgeu",
+    "beqz", "bnez", "bltz", "bgez", "blez", "bgtz",
+    "bgt", "ble", "bgtu", "bleu",
+}
+RISCV_DIV_OPS = {"div", "divu", "divw", "divuw", "rem", "remu", "remw", "remuw"}
+RISCV_LOAD_OPS = {"lb", "lh", "lw", "ld", "lbu", "lhu", "lwu", "flw", "fld"}
+RISCV_STORE_OPS = {"sb", "sh", "sw", "sd", "fsw", "fsd"}
+RISCV_SELECT_OPS = {"czero.eqz", "czero.nez"}
+
 
 def _mem_slot_key(expr: str, arch: str, esp_delta: int = 0) -> str | None:
-    """Return canonical stack-frame key if operand references sp/rbp/ebp with constant offset."""
+    """Return canonical stack-frame key if operand references sp/rbp/ebp/fp with constant offset."""
     e = expr.strip().lower()
     if arch == "arm64":
         m = re.fullmatch(r"\[\s*(sp|x29|fp)\s*(?:,\s*#?(-?(?:0x)?[0-9a-f]+))?\s*\]!?", e)
@@ -443,6 +558,12 @@ def _mem_slot_key(expr: str, arch: str, esp_delta: int = 0) -> str | None:
         if m:
             off = int(m.group(2), 0) if m.group(2) else 0
             return f"stack:{m.group(1)}:{off}"
+    elif arch == "riscv64":
+        m = re.fullmatch(r"(-?(?:0x)?[0-9a-f]+)?\(\s*(sp|x2|s0|fp|x8)\s*\)", e)
+        if m:
+            off = int(m.group(1), 0) if m.group(1) else 0
+            reg = "sp" if m.group(2) in ("sp", "x2") else "s0"
+            return f"stack:{reg}:{off}"
     else:
         m = re.fullmatch(r"(-?(?:0x)?[0-9a-f]+)?\(\s*%(rsp|esp|rbp|ebp)\s*\)", e)
         if m:
@@ -499,6 +620,15 @@ def _build_cfg(insns: list[Instruction], arch: str) -> tuple[list[list[Instructi
             if m in ARMV7_COND_BRANCHES:
                 if m.startswith("bx"):
                     return True, True, None
+                return True, True, ins.operands[-1] if ins.operands else None
+        elif arch == "riscv64":
+            if m in ("ret", "jr"):
+                return True, False, None
+            if m == "j":
+                return True, False, ins.operands[0] if ins.operands else None
+            if m == "jal" and ins.operands and norm_riscv_reg(ins.operands[0]) == "x0":
+                return True, False, ins.operands[1] if len(ins.operands) > 1 else None
+            if m in RISCV_COND_BRANCHES:
                 return True, True, ins.operands[-1] if ins.operands else None
         else:
             if m in ("ret", "retq", "retl"):
@@ -568,6 +698,14 @@ def _initial_taint(arch: str, spec: SecretSpec, insns: list[Instruction]) -> tup
                 ptr_sec.add(abi[a])
     elif arch == "armv7":
         abi = ["r0", "r1", "r2", "r3"]
+        for a in spec.secret_args:
+            if a < len(abi):
+                sec.add(abi[a])
+        for a in spec.secret_deref_args:
+            if a < len(abi):
+                ptr_sec.add(abi[a])
+    elif arch == "riscv64":
+        abi = ["x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17"]
         for a in spec.secret_args:
             if a < len(abi):
                 sec.add(abi[a])
@@ -1194,6 +1332,189 @@ def _step_armv7(
             sec.discard("FLAGS")
 
 
+def _step_riscv64(
+    ins: Instruction,
+    sec: set[str],
+    ptr_sec: set[str],
+    record_violations: bool,
+    violations: list[Violation],
+    counters: dict[str, int],
+) -> None:
+    m = ins.mnemonic
+    ops = ins.operands
+
+    # Conditional branches compare register(s) directly (no condition flags register)
+    if m in RISCV_COND_BRANCHES:
+        if record_violations:
+            counters["branch_total"] += 1
+        cmp_ops = ops[:-1] if len(ops) >= 2 else ops
+        srcs = [r for op in cmp_ops for r in extract_riscv_regs(op)]
+        tainted = [r for r in srcs if r in sec]
+        if tainted and record_violations:
+            violations.append(
+                Violation(
+                    "CT-BRANCH", ins.raw, m, ins.address,
+                    f"Secret-dependent branch {m} on {tainted}", tainted,
+                    ins.source_file, ins.source_line, ins.source_col,
+                    remediation_for_violation("CT-BRANCH", "riscv64", m),
+                )
+            )
+        return
+
+    if m in ("j", "ret", "nop", "fence", "ebreak"):
+        return
+
+    if m in ("call", "jal", "jalr", "jr", "tail"):
+        tgt = ops[-1] if ops else ""
+        tainted_args = [f"x{i}" for i in range(10, 18) if f"x{i}" in sec]
+        if any(k in tgt for k in ("div", "mod")) and tainted_args and record_violations:
+            counters["div_total"] += 1
+            violations.append(
+                Violation(
+                    "CT-DIV", ins.raw, m, ins.address,
+                    f"Call to division helper {tgt} with tainted arg", tainted_args,
+                    ins.source_file, ins.source_line, ins.source_col,
+                    remediation_for_violation("CT-DIV", "riscv64", m),
+                )
+            )
+        elif m in ("jalr", "jr") and ops:
+            reg_t = [r for r in extract_riscv_regs(ops[-1]) if r in sec]
+            if reg_t and record_violations:
+                violations.append(
+                    Violation(
+                        "CT-BRANCH", ins.raw, m, ins.address,
+                        f"Indirect jump/call {m} through secret-tainted register", reg_t,
+                        ins.source_file, ins.source_line, ins.source_col,
+                        remediation_for_violation("CT-BRANCH", "riscv64", m),
+                    )
+                )
+        return
+
+    # Variable-latency hardware division / remainder
+    if m in RISCV_DIV_OPS:
+        if record_violations:
+            counters["div_total"] += 1
+        dst = norm_riscv_reg(ops[0]) if ops else None
+        srcs = [r for op in ops[1:] for r in extract_riscv_regs(op)]
+        tainted = [r for r in srcs if r in sec]
+        if tainted and record_violations:
+            violations.append(
+                Violation(
+                    "CT-DIV", ins.raw, m, ins.address,
+                    f"Variable-latency {m} on secret operand", tainted,
+                    ins.source_file, ins.source_line, ins.source_col,
+                    remediation_for_violation("CT-DIV", "riscv64", m),
+                )
+            )
+        if dst and dst != "x0":
+            if tainted:
+                sec.add(dst)
+                ptr_sec.discard(dst)
+            else:
+                sec.discard(dst)
+                ptr_sec.discard(dst)
+        return
+
+    # Zicond constant-time conditional zero (czero.eqz / czero.nez)
+    if m in RISCV_SELECT_OPS:
+        if record_violations:
+            counters["ct_select_count"] += 1
+        dst = norm_riscv_reg(ops[0]) if ops else None
+        srcs = [r for op in ops[1:] for r in extract_riscv_regs(op)]
+        if dst and dst != "x0":
+            if any(r in sec for r in srcs):
+                sec.add(dst)
+                ptr_sec.discard(dst)
+            else:
+                sec.discard(dst)
+                ptr_sec.discard(dst)
+        return
+
+    # Loads: lw rd, off(rs1)
+    if m in RISCV_LOAD_OPS and len(ops) >= 2:
+        dst = norm_riscv_reg(ops[0])
+        mem_expr = ops[1]
+        addr_regs = extract_riscv_regs(mem_expr)
+        tainted_addr = [r for r in addr_regs if r in sec]
+        if tainted_addr and record_violations:
+            violations.append(
+                Violation(
+                    "CT-MEM", ins.raw, m, ins.address,
+                    f"Secret-dependent load address ({tainted_addr})", tainted_addr,
+                    ins.source_file, ins.source_line, ins.source_col,
+                    remediation_for_violation("CT-MEM", "riscv64", m),
+                )
+            )
+        slot = _mem_slot_key(mem_expr, "riscv64")
+        loaded_sec = (slot in sec if slot else False) or any(r in ptr_sec for r in addr_regs)
+        loaded_ptr = (slot in ptr_sec if slot else False) and not loaded_sec
+        if dst and dst != "x0":
+            if loaded_sec:
+                sec.add(dst)
+                ptr_sec.discard(dst)
+            elif loaded_ptr:
+                ptr_sec.add(dst)
+                sec.discard(dst)
+            else:
+                sec.discard(dst)
+                ptr_sec.discard(dst)
+        return
+
+    # Stores: sw rs2, off(rs1)
+    if m in RISCV_STORE_OPS and len(ops) >= 2:
+        val = norm_riscv_reg(ops[0])
+        mem_expr = ops[1]
+        addr_regs = extract_riscv_regs(mem_expr)
+        tainted_addr = [r for r in addr_regs if r in sec]
+        if tainted_addr and record_violations:
+            violations.append(
+                Violation(
+                    "CT-MEM", ins.raw, m, ins.address,
+                    f"Secret-dependent store address ({tainted_addr})", tainted_addr,
+                    ins.source_file, ins.source_line, ins.source_col,
+                    remediation_for_violation("CT-MEM", "riscv64", m),
+                )
+            )
+        slot = _mem_slot_key(mem_expr, "riscv64")
+        if slot:
+            if val and val in sec:
+                if record_violations:
+                    counters["stack_spills"] += 1
+                sec.add(slot)
+                ptr_sec.discard(slot)
+            elif val and val in ptr_sec:
+                ptr_sec.add(slot)
+                sec.discard(slot)
+            else:
+                sec.discard(slot)
+                ptr_sec.discard(slot)
+        return
+
+    # General ALU / pseudo-ops (mv, li, addi, add, sub, xor, and, or, slt, sltu, seqz, snez, ...)
+    if not ops:
+        return
+    dst = norm_riscv_reg(ops[0])
+    srcs = [r for op in ops[1:] for r in extract_riscv_regs(op)]
+
+    if m in ("xor", "sub", "subw") and len(ops) == 3:
+        s1, s2 = norm_riscv_reg(ops[1]), norm_riscv_reg(ops[2])
+        if s1 and s1 == s2 and dst and dst != "x0":
+            sec.discard(dst)
+            ptr_sec.discard(dst)
+            return
+
+    if dst and dst != "x0":
+        if any(r in sec for r in srcs):
+            sec.add(dst)
+            ptr_sec.discard(dst)
+        elif any(r in ptr_sec for r in srcs) and m in ("mv", "add", "addi", "sub", "addw"):
+            ptr_sec.add(dst)
+            sec.discard(dst)
+        else:
+            sec.discard(dst)
+            ptr_sec.discard(dst)
+
+
 def analyze_function(
     symbol: str,
     insns: list[Instruction],
@@ -1235,6 +1556,7 @@ def analyze_function(
                 exit_cond = lc
 
         for idx_i, ins in enumerate(blk):
+            before_v = len(violations)
             if arch == "arm64":
                 _step_arm64(ins, s, p, record, violations, counters)
             elif arch == "armv7":
@@ -1245,10 +1567,27 @@ def analyze_function(
                         # without polluting fall-through register taint.
                         s_tmp, p_tmp = set(s), set(p)
                         _step_armv7(ins, s_tmp, p_tmp, record, violations, counters)
+                        for v_new in violations[before_v:]:
+                            if not v_new.source_file:
+                                v_new.source_file = ins.source_file
+                                v_new.source_line = ins.source_line
+                                v_new.source_col = ins.source_col
+                            if not v_new.remediation:
+                                v_new.remediation = remediation_for_violation(v_new.kind, arch, v_new.mnemonic)
                         continue
                 _step_armv7(ins, s, p, record, violations, counters)
+            elif arch == "riscv64":
+                _step_riscv64(ins, s, p, record, violations, counters)
             else:
                 esp_d = _step_x86(ins, arch, s, p, record, violations, counters, esp_d)
+            if record and len(violations) > before_v:
+                for v_new in violations[before_v:]:
+                    if not v_new.source_file:
+                        v_new.source_file = ins.source_file
+                        v_new.source_line = ins.source_line
+                        v_new.source_col = ins.source_col
+                    if not v_new.remediation:
+                        v_new.remediation = remediation_for_violation(v_new.kind, arch, v_new.mnemonic)
         return s, p, esp_d
 
     dummy_v: list[Violation] = []
@@ -1319,7 +1658,58 @@ TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "flags": ["-target", "i386-unknown-linux-gnu", "-march=i586", "-ffreestanding"],
         "label": "x86 i586 (no CMOV)",
     },
+    "riscv64": {
+        "arch": "riscv64",
+        "flags": ["-target", "riscv64-unknown-linux-gnu", "-ffreestanding"],
+        "label": "RISC-V 64 (riscv64-linux-gnu)",
+    },
 }
+
+
+def detect_binary_arch(binary_path: Path) -> str | None:
+    """Inspect ELF or Mach-O binary headers (stdlib-only) to determine ISA automatically."""
+    try:
+        data = binary_path.read_bytes()[:64]
+    except OSError:
+        return None
+    if len(data) < 20:
+        return None
+    # ELF header
+    if data[:4] == b"\x7fELF":
+        endian = "<" if data[5] == 1 else ">"
+        e_machine = struct.unpack(f"{endian}H", data[18:20])[0]
+        return {
+            183: "arm64",    # EM_AARCH64
+            62: "x86_64",    # EM_X86_64
+            40: "armv7",     # EM_ARM
+            3: "i586",       # EM_386
+            243: "riscv64",  # EM_RISCV
+        }.get(e_machine)
+    # Mach-O 64-bit / 32-bit
+    magic = data[:4]
+    if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
+        cputype = struct.unpack("<I", data[4:8])[0]
+        return {0x0100000C: "arm64", 0x01000007: "x86_64", 12: "armv7", 7: "i586"}.get(cputype)
+    if magic in (b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce"):
+        cputype = struct.unpack(">I", data[4:8])[0]
+        return {0x0100000C: "arm64", 0x01000007: "x86_64", 12: "armv7", 7: "i586"}.get(cputype)
+    # Fat/Universal Mach-O (big-endian header: magic, nfat_arch, first arch cputype)
+    if magic == b"\xca\xfe\xba\xbe" and len(data) >= 16:
+        n_arch = struct.unpack(">I", data[4:8])[0]
+        # Prefer host slice if present (arm64 on Apple Silicon)
+        slices: list[str] = []
+        for idx in range(min(n_arch, 4)):
+            off = 8 + idx * 20
+            if off + 4 <= len(data):
+                ct = struct.unpack(">I", data[off : off + 4])[0]
+                mapped = {0x0100000C: "arm64", 0x01000007: "x86_64"}.get(ct)
+                if mapped:
+                    slices.append(mapped)
+        if "arm64" in slices:
+            return "arm64"
+        if slices:
+            return slices[0]
+    return None
 
 
 def compile_to_asm(
@@ -1329,13 +1719,16 @@ def compile_to_asm(
     *,
     compiler: str = "clang",
     extra_flags: Iterable[str] = (),
+    debug_lines: bool = True,
 ) -> str:
     prof = TARGET_PROFILES[target_key]
+    dbg_flags = ["-gline-tables-only"] if (debug_lines and "clang" in Path(compiler).name) else (["-g1"] if debug_lines else [])
     cmd = [
         compiler,
         "-std=c11",
         *prof["flags"],
         opt_flag,
+        *dbg_flags,
         *list(extra_flags),
         "-S",
         "-o",
@@ -1352,20 +1745,24 @@ def scan_binary_symbol(
     arch: str,
     spec: SecretSpec,
 ) -> AnalysisResult:
+    resolved_arch = detect_binary_arch(binary_path) if arch == "auto" else arch
+    if not resolved_arch:
+        resolved_arch = "arm64"
     cmd = ["objdump", "-d", f"--disassemble-symbols={symbol}", str(binary_path)]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         # GNU binutils objdump uses --disassemble=<sym>
         cmd = ["objdump", "-d", f"--disassemble={symbol}", str(binary_path)]
         res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    funcs = parse_functions_from_objdump(res.stdout, arch)
+    funcs = parse_functions_from_objdump(res.stdout, resolved_arch)
     insns = funcs.get(symbol, [])
-    return analyze_function(symbol, insns, arch, spec)
+    return analyze_function(symbol, insns, resolved_arch, spec)
 
 
 _AUTO_PQC_INCLUDE_RE = re.compile(
-    r"(?:ml_?(?:kem|dsa).*?(?:decompose|make_hint|poly_ntt|poly_invntt|poly_reduce|poly_caddq|poly_csubq|"
-    r"poly_compress|poly_tomsg|poly_frommsg|poly_tomont|mod_sub|mod_add|csubq|caddq)|"
+    r"(?:(?:ml_?(?:kem|dsa)|kyber|dilithium|symcryptmldsa|libcrux_ml).*?"
+    r"(?:decompose|make_hint|compute_one_hint|poly_ntt|poly_invntt|poly_reduce|poly_caddq|poly_csubq|"
+    r"poly_compress|poly_tomsg|poly_frommsg|poly_tomont|mod_sub|mod_add|csubq|caddq|reduce_once)|"
     r"constant_time_(?:lt|ge|eq|is_zero|select|conditional_mem)|"
     r"^_?(?:decap|CRYPTO_memcmp)$)",
     re.I,
@@ -1377,13 +1774,18 @@ _AUTO_PQC_EXCLUDE_RE = re.compile(
 
 
 def discover_pqc_binary_symbols(binary_path: Path, *, limit: int = 20) -> list[tuple[str, SecretSpec]]:
-    """Auto-discover defined secret-path PQC & constant-time text symbols via `nm`."""
+    """Auto-discover defined secret-path PQC & constant-time text symbols via `nm` (with `nm -D` fallback)."""
     res = subprocess.run(["nm", str(binary_path)], capture_output=True, text=True)
-    if res.returncode != 0:
+    stdout = res.stdout if res.returncode == 0 and res.stdout.strip() else ""
+    if not stdout:
+        # Stripped Linux ELF shared libraries store exported symbols in .dynsym (`nm -D`)
+        res_d = subprocess.run(["nm", "-D", str(binary_path)], capture_output=True, text=True)
+        stdout = res_d.stdout if res_d.returncode == 0 else ""
+    if not stdout:
         return []
     found: list[tuple[str, SecretSpec]] = []
     seen: set[str] = set()
-    for line in res.stdout.splitlines():
+    for line in stdout.splitlines():
         parts = line.split()
         if len(parts) < 3:
             continue
@@ -1433,7 +1835,7 @@ def main(argv: list[str] | None = None) -> int:
     p_b = sub.add_parser("check-bin", help="Scan an existing Mach-O / ELF binary symbol via objdump")
     p_b.add_argument("binary", type=Path)
     p_b.add_argument("--symbol", required=True)
-    p_b.add_argument("--arch", choices=("arm64", "x86_64", "armv7", "i586"), default="arm64")
+    p_b.add_argument("--arch", choices=("auto", "arm64", "x86_64", "armv7", "i586", "riscv64"), default="auto")
     p_b.add_argument("--secret-args", default="0")
     p_b.add_argument("--secret-deref-args", default="")
     p_b.add_argument("--json", action="store_true")

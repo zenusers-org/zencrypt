@@ -15,9 +15,9 @@ inputs:
     required: false
     default: ""
   arch:
-    description: "Comma-separated ISAs: arm64,x86_64,armv7,i586"
+    description: "Comma-separated ISAs: auto, arm64, x86_64, armv7, i586, riscv64"
     required: false
-    default: "arm64,x86_64,i586"
+    default: "arm64,x86_64,armv7,i586"
   opt:
     description: "Comma-separated optimization flags"
     required: false

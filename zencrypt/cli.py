@@ -12,19 +12,21 @@ import tomllib
 from typing import Any
 
 from zencrypt import __version__
+from zencrypt.barriers import ZCT_BARRIER_HEADER
 from zencrypt.cbom import scan_target_cbom
 from zencrypt.ct_analyzer import (
     AnalysisResult,
     SecretSpec,
     analyze_function,
     compile_to_asm,
+    detect_binary_arch,
     discover_pqc_binary_symbols,
     parse_functions_from_asm,
     scan_binary_symbol,
 )
 from zencrypt.report import render_readiness_dossier
 from zencrypt.sarif import build_sarif
-from zencrypt.tls_probe import find_openssl, openssl_version_info, probe_endpoint, run_selftest
+from zencrypt.tls_probe import find_openssl, openssl_version_info, probe_fleet, run_selftest
 
 
 def _parse_int_set(csv_str: str) -> frozenset[int]:
@@ -33,28 +35,47 @@ def _parse_int_set(csv_str: str) -> frozenset[int]:
     return frozenset(int(x.strip()) for x in csv_str.split(",") if x.strip())
 
 
+def _load_hosts(cli_hosts: list[str], hosts_file: str) -> list[str]:
+    eps = [h.strip() for h in cli_hosts if h.strip()]
+    if hosts_file:
+        for ln in Path(hosts_file).read_text(encoding="utf-8").splitlines():
+            s = ln.split("#", 1)[0].strip()
+            if s:
+                eps.append(s)
+    return eps
+
+
 def _run_ct_job(
     target: Path,
     symbol: str,
     archs: list[str],
     opts: list[str],
     spec: SecretSpec,
-    compiler: str,
+    compilers: list[str],
     extra_flags: list[str],
 ) -> list[AnalysisResult]:
     results: list[AnalysisResult] = []
     if target.suffix in (".c", ".cc", ".cpp"):
-        for arch in archs:
-            for opt in opts:
-                asm = compile_to_asm(target, arch, opt, compiler=compiler, extra_flags=extra_flags)
-                funcs = parse_functions_from_asm(asm, arch)
-                if symbol not in funcs:
-                    raise KeyError(f"Symbol {symbol!r} not found in {target} ({arch} {opt})")
-                ins, bar = funcs[symbol]
-                results.append(analyze_function(f"{symbol}[{opt}]", ins, arch, spec, inline_asm_barriers=bar))
+        for comp in compilers:
+            comp_tag = f"{Path(comp).name}:" if len(compilers) > 1 else ""
+            for arch in archs:
+                for opt in opts:
+                    asm = compile_to_asm(target, arch, opt, compiler=comp, extra_flags=extra_flags)
+                    funcs = parse_functions_from_asm(asm, arch)
+                    if symbol not in funcs:
+                        raise KeyError(f"Symbol {symbol!r} not found in {target} ({comp} {arch} {opt})")
+                    ins, bar = funcs[symbol]
+                    results.append(analyze_function(f"{symbol}[{comp_tag}{opt}]", ins, arch, spec, inline_asm_barriers=bar))
     else:
-        results.append(scan_binary_symbol(target, symbol, archs[0], spec))
+        arch = archs[0] if archs else "auto"
+        results.append(scan_binary_symbol(target, symbol, arch, spec))
     return results
+
+
+def _normalize_compilers(val: str | list[str]) -> list[str]:
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if str(x).strip()]
+    return [x.strip() for x in str(val).split(",") if x.strip()]
 
 
 def cmd_ct(args: argparse.Namespace) -> int:
@@ -68,12 +89,12 @@ def cmd_ct(args: argparse.Namespace) -> int:
         defaults = cfg.get("defaults", {})
         def_archs = defaults.get("arch", ["arm64", "x86_64", "armv7", "i586"])
         def_opts = defaults.get("opt", ["-O2", "-O3"])
-        def_compiler = defaults.get("compiler", "clang")
+        def_compilers = _normalize_compilers(defaults.get("compiler", "clang"))
         for entry in cfg.get("target", []):
             t_path = (base_dir / entry["file"]).resolve()
             archs = entry.get("arch", def_archs)
             opts = entry.get("opt", def_opts)
-            compiler = entry.get("compiler", def_compiler)
+            compilers = _normalize_compilers(entry.get("compiler", def_compilers))
             extra = list(entry.get("flags", []))
             for inc in entry.get("include_dirs", []):
                 extra.extend(["-I", str((base_dir / inc).resolve())])
@@ -81,7 +102,7 @@ def cmd_ct(args: argparse.Namespace) -> int:
                 secret_args=frozenset(entry.get("secret_args", [])),
                 secret_deref_args=frozenset(entry.get("secret_derefs", [])),
             )
-            batch = _run_ct_job(t_path, entry["symbol"], archs, opts, spec, compiler, extra)
+            batch = _run_ct_job(t_path, entry["symbol"], archs, opts, spec, compilers, extra)
             for ar in batch:
                 uri_map[ar.symbol] = entry["file"]
             results.extend(batch)
@@ -93,13 +114,15 @@ def cmd_ct(args: argparse.Namespace) -> int:
         if not t_path.exists():
             print(f"zencrypt ct: file not found: {t_path}", file=sys.stderr)
             return 2
-        archs = [a.strip() for a in args.arch.split(",") if a.strip()]
+        arch = [a.strip() for a in args.arch.split(",") if a.strip()][0]
+        if arch == "auto":
+            arch = detect_binary_arch(t_path) or "arm64"
         discovered = discover_pqc_binary_symbols(t_path, limit=args.limit)
         if not discovered:
             print(f"zencrypt ct --auto-pqc: no PQC/CT text symbols discovered in {t_path}", file=sys.stderr)
             return 2
         for sym, spec in discovered:
-            ar = scan_binary_symbol(t_path, sym, archs[0], spec)
+            ar = scan_binary_symbol(t_path, sym, arch, spec)
             uri_map[ar.symbol] = str(t_path)
             results.append(ar)
     else:
@@ -112,9 +135,12 @@ def cmd_ct(args: argparse.Namespace) -> int:
             return 2
         spec = SecretSpec(_parse_int_set(args.secret_args), _parse_int_set(args.secret_derefs))
         archs = [a.strip() for a in args.arch.split(",") if a.strip()]
+        if archs == ["auto"]:
+            archs = ["arm64"] if t_path.suffix in (".c", ".cc", ".cpp") else [detect_binary_arch(t_path) or "arm64"]
         opts = [o if o.startswith("-") else f"-{o}" for o in (x.strip() for x in args.opt.split(",") if x.strip())]
+        compilers = _normalize_compilers(args.compiler)
         extra = [x for inc in (args.include or []) for x in ("-I", inc)] + [f"-D{d}" for d in (args.define or [])]
-        results = _run_ct_job(t_path, args.symbol, archs, opts, spec, args.compiler, extra)
+        results = _run_ct_job(t_path, args.symbol, archs, opts, spec, compilers, extra)
         for ar in results:
             uri_map[ar.symbol] = str(t_path)
 
@@ -131,22 +157,29 @@ def cmd_ct(args: argparse.Namespace) -> int:
     else:
         for r in results:
             status = "PASS" if r.is_constant_time else f"FAIL ({len(r.violations)} violation(s))"
-            print(f"[zencrypt ct] {r.symbol:38s} arch={r.arch:6s} insns={r.instruction_count:4d} -> {status}")
+            print(f"[zencrypt ct] {r.symbol:38s} arch={r.arch:7s} insns={r.instruction_count:4d} -> {status}")
             for v in r.violations[:3]:
-                print(f"    ! {v.kind:9s} {v.instruction}  ({v.reason})")
+                loc = f" [{v.source_file}:{v.source_line}]" if v.source_line > 0 else ""
+                print(f"    ! {v.kind:9s} {v.instruction}{loc}  ({v.reason})")
+                if v.remediation:
+                    print(f"      Fix: {v.remediation}")
     return 1 if any_fail else 0
 
 
 def cmd_tls(args: argparse.Namespace) -> int:
     reports: list[dict[str, Any]] = []
+    endpoints = _load_hosts(args.endpoints, args.hosts_file)
     if args.selftest:
         reports.append(run_selftest())
-    elif args.endpoints:
-        for ep in args.endpoints:
-            host, port = (ep.rsplit(":", 1)[0], int(ep.rsplit(":", 1)[1])) if ":" in ep else (ep, 443)
-            reports.append(probe_endpoint(host, port, groups=args.groups or None, timeout=args.timeout))
+    elif endpoints:
+        reports = probe_fleet(
+            endpoints,
+            groups=args.groups or None,
+            timeout=args.timeout,
+            concurrency=args.concurrency,
+        )
     else:
-        print("zencrypt tls: specify one or more <host[:port]> endpoints or --selftest", file=sys.stderr)
+        print("zencrypt tls: specify one or more <host[:port]> endpoints, --hosts-file, or --selftest", file=sys.stderr)
         return 2
 
     if args.out:
@@ -157,13 +190,24 @@ def cmd_tls(args: argparse.Namespace) -> int:
     else:
         for rep in reports:
             proj = rep["cnsa2_projection"]
-            pqc_tag = "PQC-KEM" if rep["is_pqc_key_exchange"] else "CLASSICAL"
+            pqc_tag = "PQC-KEM" if rep["is_pqc_key_exchange"] else ("INTOLERANT" if rep.get("pqc_client_hello_intolerant") else "CLASSICAL")
             iw_tag = "BREACHES IW10" if proj["breaches_iw10"] else "FITS IW10"
+            leaf = rep.get("leaf_certificate") or {}
+            cert_tag = f" cert={leaf.get('key_algorithm', 'n/a')}" if leaf.get("key_algorithm") else ""
             print(
-                f"[zencrypt tls] {rep['endpoint']:28s} group={str(rep['negotiated_group']):18s} [{pqc_tag:9s}] "
-                f"certs={rep['cert_chain_depth']} F2={rep['flight2_server_auth_bytes']:5,d}B -> "
-                f"CNSA2={proj['projected_server_flight2_bytes']:6,d}B ({iw_tag})"
+                f"[zencrypt tls] {rep['endpoint']:28s} group={str(rep['negotiated_group']):18s} [{pqc_tag:10s}] "
+                f"F2={rep['flight2_server_auth_bytes']:5,d}B -> "
+                f"CNSA2={proj['projected_server_flight2_bytes']:6,d}B ({iw_tag}){cert_tag}"
             )
+
+    if args.fail_on:
+        policy = args.fail_on
+        if policy == "no-pqc" and any(not r.get("is_pqc_key_exchange") for r in reports):
+            return 1
+        if policy == "iw10-breach" and any(r.get("cnsa2_projection", {}).get("breaches_iw10") for r in reports):
+            return 1
+        if policy == "intolerant" and any(r.get("pqc_client_hello_intolerant") for r in reports):
+            return 1
     return 0
 
 
@@ -180,10 +224,35 @@ def cmd_cbom(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(res, indent=2))
     else:
+        sf = res["scanned_files"]
         print(f"[zencrypt cbom] Target: {res['target']}  Grade: {res['readiness_grade']}")
-        print(f"  Scanned: {res['scanned_files']['binaries']} binaries, {res['scanned_files']['certificates']} certs, {res['scanned_files']['sources']} source files")
+        print(
+            f"  Scanned: {sf['binaries']} binaries, {sf['certificates']} certs, "
+            f"{sf['sources']} sources, {sf.get('configs', 0)} configs/manifests"
+        )
+        if res.get("linked_crypto_libraries"):
+            print(f"  Linked crypto libraries: {', '.join(res['linked_crypto_libraries'])}")
         for a in res["assets"]:
-            print(f"  - {a['algorithm']:26s} [{a['source_type']:16s}] L{a['quantum_level']} -> {a['cnsa2_status']}")
+            print(f"  - {a['algorithm']:28s} [{a['source_type']:19s}] L{a['quantum_level']} -> {a['cnsa2_status']}")
+
+    if args.fail_on == "broken" and res["status_counts"].get("broken-legacy", 0) > 0:
+        return 1
+    if args.fail_on == "quantum-vulnerable" and (
+        res["status_counts"].get("broken-legacy", 0) + res["status_counts"].get("quantum-vulnerable-2030", 0) > 0
+    ):
+        return 1
+    return 0
+
+
+def cmd_barriers(args: argparse.Namespace) -> int:
+    """Emit the portable C11/C99 constant-time register-barrier header (zencrypt_ct.h)."""
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(ZCT_BARRIER_HEADER, encoding="utf-8")
+        print(f"[zencrypt barriers] Wrote portable C11 constant-time barrier header -> {out_p}")
+    else:
+        sys.stdout.write(ZCT_BARRIER_HEADER)
     return 0
 
 
@@ -222,8 +291,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
         if args.cyclonedx:
             Path(args.cyclonedx).write_text(json.dumps(cbom_res["cyclonedx_1_7"], indent=2) + "\n", encoding="utf-8")
         if args.auto_pqc and t_path.is_file():
+            resolved_arch = detect_binary_arch(t_path) if args.arch == "auto" else args.arch
+            resolved_arch = resolved_arch or "arm64"
             for sym, spec in discover_pqc_binary_symbols(t_path, limit=args.limit):
-                ar = scan_binary_symbol(t_path, sym, args.arch, spec)
+                ar = scan_binary_symbol(t_path, sym, resolved_arch, spec)
                 uri_map[ar.symbol] = str(t_path)
                 ct_results.append(ar)
 
@@ -234,7 +305,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         defaults = cfg.get("defaults", {})
         def_archs = defaults.get("arch", ["arm64", "x86_64", "armv7", "i586"])
         def_opts = defaults.get("opt", ["-O2", "-O3"])
-        def_compiler = defaults.get("compiler", "clang")
+        def_compilers = _normalize_compilers(defaults.get("compiler", "clang"))
         for entry in cfg.get("target", []):
             t_p = (base_dir / entry["file"]).resolve()
             extra = list(entry.get("flags", []))
@@ -244,7 +315,15 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 secret_args=frozenset(entry.get("secret_args", [])),
                 secret_deref_args=frozenset(entry.get("secret_derefs", [])),
             )
-            batch = _run_ct_job(t_p, entry["symbol"], entry.get("arch", def_archs), entry.get("opt", def_opts), spec, entry.get("compiler", def_compiler), extra)
+            batch = _run_ct_job(
+                t_p,
+                entry["symbol"],
+                entry.get("arch", def_archs),
+                entry.get("opt", def_opts),
+                spec,
+                _normalize_compilers(entry.get("compiler", def_compilers)),
+                extra,
+            )
             for ar in batch:
                 uri_map[ar.symbol] = entry["file"]
             ct_results.extend(batch)
@@ -252,9 +331,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if args.sarif and ct_results:
         Path(args.sarif).write_text(json.dumps(build_sarif(ct_results, uri_map), indent=2) + "\n", encoding="utf-8")
 
-    for ep in (args.host or []):
-        host, port = (ep.rsplit(":", 1)[0], int(ep.rsplit(":", 1)[1])) if ":" in ep else (ep, 443)
-        tls_reports.append(probe_endpoint(host, port, timeout=args.timeout))
+    endpoints = _load_hosts(args.host or [], args.hosts_file)
+    if endpoints:
+        tls_reports = probe_fleet(endpoints, timeout=args.timeout, concurrency=args.concurrency)
 
     doc = render_readiness_dossier(
         org_name=args.org_name,
@@ -276,12 +355,26 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 def cmd_doctor(_args: argparse.Namespace) -> int:
     ossl_info = openssl_version_info(find_openssl())
+    clang_bin = shutil.which("clang")
+    riscv_ok = False
+    if clang_bin:
+        r = subprocess.run(
+            [clang_bin, "-target", "riscv64-unknown-linux-gnu", "-x", "c", "-S", "-o", "-", "-"],
+            input="int f(int x){return x;}\n",
+            capture_output=True,
+            text=True,
+        )
+        riscv_ok = r.returncode == 0
     checks = {
         "zencrypt_version": __version__,
-        "clang": shutil.which("clang"),
+        "clang": clang_bin,
         "gcc": shutil.which("gcc"),
         "objdump": shutil.which("objdump"),
         "nm": shutil.which("nm"),
+        "otool": shutil.which("otool"),
+        "ldd": shutil.which("ldd"),
+        "supported_isas": ["arm64", "x86_64", "armv7", "i586", "riscv64"],
+        "clang_cross_riscv64": riscv_ok,
         "openssl": ossl_info,
     }
     print(json.dumps(checks, indent=2))
@@ -299,33 +392,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_ct.add_argument("--auto-pqc", action="store_true", help="Auto-discover PQC/CT symbols in a compiled ELF/Mach-O binary via nm")
     p_ct.add_argument("--limit", type=int, default=20, help="Max symbols to audit under --auto-pqc")
     p_ct.add_argument("--symbol", default="", help="Function symbol to audit")
-    p_ct.add_argument("--arch", default="arm64", help="Comma-separated ISAs: arm64,x86_64,armv7,i586")
+    p_ct.add_argument("--arch", default="auto", help="ISA(s): auto, arm64, x86_64, armv7, i586, riscv64 (comma-separated for C)")
     p_ct.add_argument("--opt", default="-O2,-O3", help="Comma-separated optimization flags")
-    p_ct.add_argument("--compiler", default="clang", help="Compiler executable (clang, gcc)")
+    p_ct.add_argument("--compiler", default="clang", help="Compiler executable(s), comma-separated (e.g. clang,gcc)")
     p_ct.add_argument("-I", "--include", action="append", help="Include directory for C compilation")
     p_ct.add_argument("-D", "--define", action="append", help="Preprocessor macro definition")
     p_ct.add_argument("--secret-args", default="", help="0-indexed secret scalar parameter indices")
     p_ct.add_argument("--secret-derefs", default="", help="0-indexed secret pointer-deref parameter indices")
-    p_ct.add_argument("--sarif", default="", help="Write OASIS SARIF 2.1.0 report")
+    p_ct.add_argument("--sarif", default="", help="Write OASIS SARIF 2.1.0 report with DWARF line attribution")
     p_ct.add_argument("--out", default="", help="Write JSON results to file")
     p_ct.add_argument("--json", action="store_true", help="Print JSON to stdout")
     p_ct.set_defaults(func=cmd_ct)
 
-    p_tls = sub.add_parser("tls", help="Probe live TLS 1.3 endpoints for PQC KEMs, wire flights, and CNSA 2.0 IW10 cliff")
+    p_tls = sub.add_parser("tls", help="Concurrently probe live TLS 1.3 endpoints for PQC KEMs, leaf certs, and CNSA 2.0 IW10 cliff")
     p_tls.add_argument("endpoints", nargs="*", help="Target host[:port] endpoint(s)")
+    p_tls.add_argument("--hosts-file", default="", help="Newline-delimited file of host[:port] endpoints")
+    p_tls.add_argument("--concurrency", type=int, default=8, help="Max concurrent TLS probes")
     p_tls.add_argument("--groups", default="", help="Explicit OpenSSL -groups list")
     p_tls.add_argument("--timeout", type=float, default=10.0, help="Per-host socket timeout in seconds")
     p_tls.add_argument("--selftest", action="store_true", help="Run live local OpenSSL CNSA 2.0 (ML-KEM-1024 + ML-DSA-87) selftest")
+    p_tls.add_argument("--fail-on", choices=("", "no-pqc", "iw10-breach", "intolerant"), default="", help="CI gate exit-1 policy")
     p_tls.add_argument("--out", default="", help="Write JSON results to file")
     p_tls.add_argument("--json", action="store_true", help="Print JSON to stdout")
     p_tls.set_defaults(func=cmd_tls)
 
-    p_cbom = sub.add_parser("cbom", help="Scan binaries, certificates, and sources to generate a CycloneDX 1.7 CBOM")
-    p_cbom.add_argument("target", help="Path to binary, certificate, or project directory")
+    p_cbom = sub.add_parser("cbom", help="Scan binaries, certs, configs, and manifests to generate a CycloneDX 1.7 CBOM")
+    p_cbom.add_argument("target", help="Path to binary, certificate, config, or project directory")
     p_cbom.add_argument("--cyclonedx", default="", help="Write standards-compliant CycloneDX 1.7 JSON file")
+    p_cbom.add_argument("--fail-on", choices=("", "broken", "quantum-vulnerable"), default="", help="CI gate exit-1 policy")
     p_cbom.add_argument("--out", default="", help="Write full assessment JSON to file")
     p_cbom.add_argument("--json", action="store_true", help="Print JSON to stdout")
     p_cbom.set_defaults(func=cmd_cbom)
+
+    p_bar = sub.add_parser("barriers", help="Emit portable C11 constant-time register-barrier header (zencrypt_ct.h)")
+    p_bar.add_argument("--out", default="", help="Output header path (defaults to stdout)")
+    p_bar.set_defaults(func=cmd_barriers)
 
     p_rep = sub.add_parser("report", help="Generate a print-ready HTML CNSA 2.0 Readiness Assessment Dossier")
     p_rep.add_argument("--org-name", default="Target Organization", help="Organization or system name")
@@ -335,13 +436,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--out", required=True, help="Output HTML path")
     p_rep.set_defaults(func=cmd_report)
 
-    p_scan = sub.add_parser("scan", help="Turnkey CNSA 2.0 audit: CBOM + binary CT + live TLS -> HTML dossier")
-    p_scan.add_argument("--target", default="", help="Binary, certificate, or directory to scan for CBOM (and --auto-pqc CT)")
+    p_scan = sub.add_parser("scan", help="Turnkey CNSA 2.0 audit: CBOM + binary CT + concurrent live TLS -> HTML dossier")
+    p_scan.add_argument("--target", default="", help="Binary, certificate, config, or directory to scan for CBOM (and --auto-pqc CT)")
     p_scan.add_argument("--ct-config", default="", help="Optional zencrypt.toml manifest for cross-ISA CT verification")
     p_scan.add_argument("--auto-pqc", action="store_true", help="Auto-audit discovered PQC/CT symbols if --target is a binary")
-    p_scan.add_argument("--arch", default="arm64", help="Target ISA for --auto-pqc binary disassembly")
+    p_scan.add_argument("--arch", default="auto", help="Target ISA for --auto-pqc binary disassembly (default: auto-detect)")
     p_scan.add_argument("--limit", type=int, default=16, help="Max auto-discovered binary symbols")
     p_scan.add_argument("--host", action="append", help="Live TLS endpoint host[:port] (repeatable)")
+    p_scan.add_argument("--hosts-file", default="", help="Newline-delimited file of host[:port] endpoints")
+    p_scan.add_argument("--concurrency", type=int, default=8, help="Max concurrent TLS probes")
     p_scan.add_argument("--timeout", type=float, default=10.0, help="Per-host TLS probe timeout")
     p_scan.add_argument("--org-name", default="Target Organization", help="Organization or system name for the dossier")
     p_scan.add_argument("--sarif", default="", help="Optional OASIS SARIF 2.1.0 output path")

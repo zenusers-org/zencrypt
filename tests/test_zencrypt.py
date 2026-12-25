@@ -1,16 +1,25 @@
-"""Deterministic unit and integration tests for zencrypt."""
+"""Deterministic unit and integration tests for zencrypt v0.3.0."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import unittest
 
+from zencrypt.barriers import ZCT_BARRIER_HEADER
 from zencrypt.cbom import scan_target_cbom
 from zencrypt.cli import main as cli_main
-from zencrypt.ct_analyzer import SecretSpec, analyze_function, compile_to_asm, parse_functions_from_asm, split_operands
+from zencrypt.ct_analyzer import (
+    SecretSpec,
+    analyze_function,
+    compile_to_asm,
+    detect_binary_arch,
+    parse_functions_from_asm,
+    split_operands,
+)
 from zencrypt.report import render_readiness_dossier
 from zencrypt.sarif import build_sarif
 from zencrypt.tls_probe import find_openssl, openssl_version_info, run_selftest
@@ -25,7 +34,7 @@ class TestCTAnalyzer(unittest.TestCase):
         ops = split_operands("{ v3, v4 }, [x9], #32")
         self.assertEqual(ops, ["{ v3, v4 }", "[x9]", "#32"])
 
-    def test_arm1_bitmask_fails_and_arm3_asmbar_passes(self) -> None:
+    def test_arm1_bitmask_fails_with_dwarf_line_and_arm3_passes(self) -> None:
         spec = SecretSpec(secret_args=frozenset({2}), secret_deref_args=frozenset({0, 1}))
         asm = compile_to_asm(PQC_C, "arm64", "-O3")
         funcs = parse_functions_from_asm(asm, "arm64")
@@ -33,13 +42,125 @@ class TestCTAnalyzer(unittest.TestCase):
         ins_bad, bar_bad = funcs["mlkem_fo_cmov32_arm1_bitmask"]
         res_bad = analyze_function("mlkem_fo_cmov32_arm1_bitmask", ins_bad, "arm64", spec, inline_asm_barriers=bar_bad)
         self.assertFalse(res_bad.is_constant_time, "Expected LLVM -O3 to lower arm1_bitmask to a secret branch on arm64")
+        v0 = res_bad.violations[0]
+        self.assertGreater(v0.source_line, 1, f"Expected DWARF .loc line > 1, got {v0}")
+        self.assertIn("pqc_primitives.c", v0.source_file)
+        self.assertIn("zct_barrier_u32", v0.remediation)
 
         ins_ok, bar_ok = funcs["mlkem_fo_cmov32_arm3_asmbar"]
         res_ok = analyze_function("mlkem_fo_cmov32_arm3_asmbar", ins_ok, "arm64", spec, inline_asm_barriers=bar_ok)
         self.assertTrue(res_ok.is_constant_time, f"Expected arm3_asmbar clean, got: {res_ok.violations}")
         self.assertGreater(res_ok.inline_asm_barriers, 0)
 
-    def test_sarif_v210_emission_and_cli_config(self) -> None:
+    def test_riscv64_branch_div_mem_and_zicond_ct(self) -> None:
+        rv_asm = """
+.text
+.globl rv_leaky_branch
+rv_leaky_branch:
+    beqz a0, .L1
+    mv a0, a1
+    ret
+.L1:
+    mv a0, a2
+    ret
+
+.globl rv_leaky_div
+rv_leaky_div:
+    divu a0, a0, a1
+    ret
+
+.globl rv_leaky_lut
+rv_leaky_lut:
+    slli t0, a0, 2
+    add t1, a1, t0
+    lw a0, 0(t1)
+    ret
+
+.globl rv_zicond_ct
+rv_zicond_ct:
+    czero.eqz t0, a1, a0
+    czero.nez t1, a2, a0
+    or a0, t0, t1
+    ret
+"""
+        funcs = parse_functions_from_asm(rv_asm, "riscv64")
+        spec = SecretSpec(secret_args=frozenset({0}))
+
+        r_br = analyze_function("rv_leaky_branch", funcs["rv_leaky_branch"][0], "riscv64", spec)
+        self.assertFalse(r_br.is_constant_time)
+        self.assertEqual(r_br.violations[0].kind, "CT-BRANCH")
+
+        r_div = analyze_function("rv_leaky_div", funcs["rv_leaky_div"][0], "riscv64", spec)
+        self.assertFalse(r_div.is_constant_time)
+        self.assertEqual(r_div.violations[0].kind, "CT-DIV")
+
+        r_mem = analyze_function("rv_leaky_lut", funcs["rv_leaky_lut"][0], "riscv64", spec)
+        self.assertFalse(r_mem.is_constant_time)
+        self.assertEqual(r_mem.violations[0].kind, "CT-MEM")
+
+        r_ok = analyze_function("rv_zicond_ct", funcs["rv_zicond_ct"][0], "riscv64", spec)
+        self.assertTrue(r_ok.is_constant_time, f"Expected Zicond select CT-clean, got: {r_ok.violations}")
+        self.assertEqual(r_ok.ct_select_count, 2)
+
+    def test_detect_binary_arch_elf_and_macho(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for e_mach, expected in [(183, "arm64"), (62, "x86_64"), (40, "armv7"), (3, "i586"), (243, "riscv64")]:
+                hdr = bytearray(64)
+                hdr[0:4] = b"\x7fELF"
+                hdr[4] = 2  # 64-bit
+                hdr[5] = 1  # little-endian
+                struct.pack_into("<H", hdr, 18, e_mach)
+                p = d / f"test_{expected}.elf"
+                p.write_bytes(bytes(hdr))
+                self.assertEqual(detect_binary_arch(p), expected)
+
+            # Mach-O 64 little-endian arm64
+            m_hdr = bytearray(64)
+            m_hdr[0:4] = b"\xcf\xfa\xed\xfe"
+            struct.pack_into("<I", m_hdr, 4, 0x0100000C)
+            mp = d / "test_arm64.macho"
+            mp.write_bytes(bytes(m_hdr))
+            self.assertEqual(detect_binary_arch(mp), "arm64")
+
+    def test_portable_barriers_header_is_ct_clean_across_4_isas(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            hdr_p = d / "zencrypt_ct.h"
+            rc = cli_main(["barriers", "--out", str(hdr_p)])
+            self.assertEqual(rc, 0)
+            self.assertIn("zct_barrier_u32", hdr_p.read_text(encoding="utf-8"))
+
+            harness = d / "harness.c"
+            harness.write_text(
+                '#include "zencrypt_ct.h"\n'
+                "uint32_t t_nz(uint32_t a) { return zct_nonzero_mask_u32(a); }\n"
+                "uint32_t t_lt(uint32_t a, uint32_t b) { return zct_lt_mask_u32(a, b); }\n"
+                "uint32_t t_sel(uint32_t m, uint32_t a, uint32_t b) { return zct_select_u32(m, a, b); }\n"
+                "int32_t  t_caddq(int32_t x) { return zct_caddq_i32(x, 8380417); }\n"
+                "void     t_cmov(uint8_t *dst, const uint8_t *src, uint32_t c) { zct_cmov_bytes(dst, src, 32, c); }\n",
+                encoding="utf-8",
+            )
+            cases = [
+                ("t_nz", SecretSpec(secret_args=frozenset({0}))),
+                ("t_lt", SecretSpec(secret_args=frozenset({0, 1}))),
+                ("t_sel", SecretSpec(secret_args=frozenset({0, 1, 2}))),
+                ("t_caddq", SecretSpec(secret_args=frozenset({0}))),
+                ("t_cmov", SecretSpec(secret_args=frozenset({2}), secret_deref_args=frozenset({0, 1}))),
+            ]
+            for arch in ("arm64", "x86_64", "armv7", "i586"):
+                for opt in ("-O2", "-O3"):
+                    asm = compile_to_asm(harness, arch, opt, extra_flags=["-I", str(d)])
+                    funcs = parse_functions_from_asm(asm, arch)
+                    for sym, spec in cases:
+                        ins, bars = funcs[sym]
+                        res = analyze_function(sym, ins, arch, spec, inline_asm_barriers=bars)
+                        self.assertTrue(
+                            res.is_constant_time,
+                            f"Barrier primitive {sym} leaked on {arch} {opt}: {res.violations}",
+                        )
+
+    def test_sarif_v210_emission_with_exact_source_line_and_cli_config(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sarif_p = Path(td) / "out.sarif"
             out_p = Path(td) / "out.json"
@@ -50,7 +171,6 @@ class TestCTAnalyzer(unittest.TestCase):
             self.assertEqual(sarif["runs"][0]["tool"]["driver"]["name"], "zencrypt")
             self.assertEqual(len(sarif["runs"][0]["results"]), 0)
 
-            # Verify non-zero exit + populated SARIF on known leaky symbol
             sarif_bad = Path(td) / "bad.sarif"
             rc_bad = cli_main([
                 "ct", str(PQC_C), "--symbol", "mlkem_fo_cmov32_arm1_bitmask",
@@ -59,16 +179,19 @@ class TestCTAnalyzer(unittest.TestCase):
             ])
             self.assertEqual(rc_bad, 1)
             sarif_b = json.loads(sarif_bad.read_text(encoding="utf-8"))
-            self.assertGreater(len(sarif_b["runs"][0]["results"]), 0)
+            first_res = sarif_b["runs"][0]["results"][0]
+            self.assertGreater(first_res["locations"][0]["physicalLocation"]["region"]["startLine"], 1)
+            self.assertIn("Fix:", first_res["message"]["text"])
 
 
 class TestCBOMAndDossier(unittest.TestCase):
-    def test_cbom_source_and_cert_and_cyclonedx_1_7(self) -> None:
+    def test_cbom_source_cert_config_manifest_and_fail_on(self) -> None:
         ossl = find_openssl()
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             (d / "sample.c").write_text("/* Uses EVP_PKEY_RSA and ML-KEM-1024 and EVP_md5 */\n", encoding="utf-8")
-            # Generate a real classical P-256 self-signed cert
+            (d / "nginx.conf").write_text("ssl_protocols TLSv1.1 TLSv1.3;\nssl_ecdh_curve X25519MLKEM768;\n", encoding="utf-8")
+            (d / "Cargo.toml").write_text('[dependencies]\nlibcrux-ml-kem = "0.0.2"\nring = "0.17"\n', encoding="utf-8")
             cnf = d / "mini.cnf"
             cnf.write_text("[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=cbom-test\n", encoding="utf-8")
             subprocess.run([ossl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(d / "k.key")], check=True, capture_output=True)
@@ -78,16 +201,24 @@ class TestCBOMAndDossier(unittest.TestCase):
             cdx = res["cyclonedx_1_7"]
             self.assertEqual(cdx["bomFormat"], "CycloneDX")
             self.assertEqual(cdx["specVersion"], "1.7")
+            self.assertEqual(res["scanned_files"]["configs"], 2)
             algos = {a["algorithm"] for a in res["assets"]}
             self.assertIn("ML-KEM-1024", algos)
-            self.assertIn("RSA", algos)
-            self.assertIn("SHA-1 / MD5", algos)
+            self.assertIn("Legacy TLS/SSL (< TLS 1.2)", algos)
+            self.assertIn("TLS X25519MLKEM768 Hybrid Group", algos)
+            self.assertIn("libcrux (PQC Crypto Crate)", algos)
             self.assertTrue(any(a["source_type"] == "x509-certificate" for a in res["assets"]))
+            self.assertTrue(all("deadline" in a for a in res["assets"]))
             self.assertIn("FAIL", res["readiness_grade"])
+
+            rc_gate = cli_main(["cbom", str(d), "--fail-on", "broken"])
+            self.assertEqual(rc_gate, 1)
 
             html_doc = render_readiness_dossier(org_name="Test Corp", cbom_result=res)
             self.assertIn("CNSA 2.0", html_doc)
             self.assertIn("ML-KEM-1024", html_doc)
+            self.assertIn("Prioritized Remediation Roadmap", html_doc)
+            self.assertIn("Cryptographic Inventory Posture Breakdown", html_doc)
 
     def test_cbom_real_compiled_binary(self) -> None:
         lib = Path("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
@@ -100,7 +231,7 @@ class TestCBOMAndDossier(unittest.TestCase):
         self.assertIn("RSA", algos)
         self.assertIn("AES-256", algos)
 
-    def test_auto_pqc_and_turnkey_scan_dossier(self) -> None:
+    def test_auto_pqc_auto_arch_and_turnkey_scan_dossier(self) -> None:
         lib = Path("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
         if not lib.exists():
             self.skipTest("Homebrew OpenSSL libcrypto.3.dylib not present")
@@ -117,14 +248,16 @@ class TestCBOMAndDossier(unittest.TestCase):
             ])
             self.assertEqual(rc, 0)
             html_txt = out_html.read_text(encoding="utf-8")
-            self.assertIn("prefers-color-scheme: dark", html_txt)
+            self.assertIn("prefers-color-scheme: light", html_txt)
+            self.assertIn("zr_gh", html_txt)  # Machined 3D Hexagonal emblem embedded
+            self.assertIn("/100 READY", html_txt)
             self.assertIn("ML-KEM-1024", html_txt)
             self.assertEqual(json.loads(cdx_p.read_text(encoding="utf-8"))["specVersion"], "1.7")
             self.assertEqual(json.loads(sarif_p.read_text(encoding="utf-8"))["version"], "2.1.0")
 
 
 class TestTLSProbe(unittest.TestCase):
-    def test_live_cnsa2_selftest(self) -> None:
+    def test_live_cnsa2_selftest_with_leaf_cert_audit_and_svg_chart(self) -> None:
         info = openssl_version_info()
         if not info["supports_native_pqc"]:
             self.skipTest(f"OpenSSL lacks native PQC ({info['version']})")
@@ -133,6 +266,18 @@ class TestTLSProbe(unittest.TestCase):
         self.assertTrue(rep["is_pqc_key_exchange"])
         self.assertGreater(rep["flight2_server_auth_bytes"], 20000)
         self.assertFalse(rep["fits_rfc6928_iw10"])
+        self.assertEqual(rep["leaf_certificate"]["cnsa2_status"], "cnsa2-approved")
+        self.assertGreaterEqual(rep["leaf_certificate"]["days_until_expiry"], 1)
+        self.assertGreater(rep["cnsa2_projection"]["plants_mtc_savings_bytes"], 10000)
+
+        # Verify SVG Flight 2 vs IW10 chart renders in dossier
+        doc = render_readiness_dossier(org_name="Live CNSA2 Selftest", tls_results=[rep])
+        self.assertIn("IW10 14.6 KB", doc)
+        self.assertIn("PLANTS MTC 10.0 KB", doc)
+
+        # Verify CLI --fail-on iw10-breach policy gate returns 1
+        rc = cli_main(["tls", "--selftest", "--fail-on", "iw10-breach"])
+        self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":

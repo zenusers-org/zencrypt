@@ -48,27 +48,32 @@ SARIF_RULES = [
 
 
 def build_sarif(results: list[AnalysisResult], target_uris: dict[str, str] | str) -> dict[str, Any]:
-    """Build an OASIS SARIF v2.1.0 log from one or more CT AnalysisResults."""
+    """Build an OASIS SARIF v2.1.0 log with exact DWARF source lines & remediation guidance."""
     sarif_results: list[dict[str, Any]] = []
     for ar in results:
-        uri = target_uris if isinstance(target_uris, str) else target_uris.get(ar.symbol, "unknown")
+        default_uri = target_uris if isinstance(target_uris, str) else target_uris.get(ar.symbol, "unknown")
         for v in ar.violations:
             level = "warning" if v.kind == "CT-CALL" else "error"
+            uri = v.source_file or default_uri
+            region: dict[str, Any] = {"startLine": v.source_line if v.source_line > 0 else 1}
+            if v.source_col > 0:
+                region["startColumn"] = v.source_col
+            msg = (
+                f"[{ar.arch}] {ar.symbol}: {v.reason} at `{v.instruction}` "
+                f"(address {v.address}; tainted inputs: {', '.join(v.tainted_inputs) or 'flags'})"
+            )
+            if v.remediation:
+                msg += f" — Fix: {v.remediation}"
             sarif_results.append(
                 {
                     "ruleId": v.kind,
                     "level": level,
-                    "message": {
-                        "text": (
-                            f"[{ar.arch}] {ar.symbol}: {v.reason} at `{v.instruction}` "
-                            f"(address {v.address}; tainted inputs: {', '.join(v.tainted_inputs) or 'flags'})"
-                        )
-                    },
+                    "message": {"text": msg},
                     "locations": [
                         {
                             "physicalLocation": {
                                 "artifactLocation": {"uri": uri},
-                                "region": {"startLine": 1},
+                                "region": region,
                             }
                         }
                     ],
@@ -77,6 +82,9 @@ def build_sarif(results: list[AnalysisResult], target_uris: dict[str, str] | str
                         "symbol": ar.symbol,
                         "instruction": v.instruction,
                         "address": v.address,
+                        "source_line": v.source_line,
+                        "source_col": v.source_col,
+                        "remediation": v.remediation,
                     },
                 }
             )

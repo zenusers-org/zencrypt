@@ -1,7 +1,8 @@
-"""Live TLS 1.3 & Post-Quantum wire-flight, MTU, and RFC 6928 IW10 probe."""
+"""Live TLS 1.3 & Post-Quantum wire-flight, certificate, MTU, and RFC 6928 IW10 probe."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import math
 from pathlib import Path
@@ -89,11 +90,76 @@ def _parse_sclient_metadata(text: str) -> dict[str, Any]:
             meta["peer_signature_type"] = s.split(":", 1)[1].strip()
 
     # Count certificates in chain from -showcerts or depth lines
-    pem_count = len(re.findall(r"-----BEGIN CERTIFICATE-----", text))
+    pem_blocks = re.findall(r"-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----", text)
     chain_lines = re.findall(r"^\s*\d+\s+s:(.+)$", text, flags=re.M)
-    meta["cert_chain_depth"] = max(pem_count, len(chain_lines))
+    meta["cert_chain_depth"] = max(len(pem_blocks), len(chain_lines))
     meta["cert_subjects"] = [c.strip() for c in chain_lines[:6]]
+    meta["leaf_pem"] = pem_blocks[0] if pem_blocks else ""
     return meta
+
+
+def _inspect_leaf_cert(pem_text: str, ossl: str) -> dict[str, Any]:
+    """Parse leaf X.509 certificate key algorithm, bit strength, expiry, and CNSA 2.0 status."""
+    empty: dict[str, Any] = {
+        "subject": "",
+        "issuer": "",
+        "key_algorithm": "",
+        "signature_algorithm": "",
+        "not_after": "",
+        "days_until_expiry": None,
+        "cnsa2_status": "unknown",
+    }
+    if not pem_text:
+        return empty
+    res = subprocess.run([ossl, "x509", "-noout", "-text"], input=pem_text, text=True, capture_output=True)
+    if res.returncode != 0:
+        return empty
+    txt = res.stdout
+    subj_m = re.search(r"Subject:\s*(.+)", txt)
+    iss_m = re.search(r"Issuer:\s*(.+)", txt)
+    pk_m = re.search(r"Public Key Algorithm:\s*(.+)", txt)
+    bits_m = re.search(r"(?:Public-Key|RSA Public-Key|ED25519|ML-DSA):\s*\((\d+)\s*bit\)", txt)
+    curve_m = re.search(r"ASN1 OID:\s*(\S+)", txt)
+    sig_m = re.search(r"Signature Algorithm:\s*(.+)", txt)
+    na_m = re.search(r"Not After\s*:\s*(.+)", txt)
+
+    pk = pk_m.group(1).strip() if pk_m else ""
+    if curve_m:
+        pk = f"{pk} ({curve_m.group(1)})"
+    elif bits_m:
+        pk = f"{pk} ({bits_m.group(1)}-bit)"
+    sig = sig_m.group(1).strip() if sig_m else ""
+    na_str = na_m.group(1).strip() if na_m else ""
+
+    days_left: int | None = None
+    if na_str:
+        for fmt in ("%b %d %H:%M:%S %Y %Z", "%b  %d %H:%M:%S %Y %Z"):
+            try:
+                dt = datetime.strptime(" ".join(na_str.split()), fmt).replace(tzinfo=timezone.utc)
+                days_left = (dt - datetime.now(timezone.utc)).days
+                break
+            except ValueError:
+                continue
+
+    combined = f"{pk} / {sig}".upper()
+    if "ML-DSA-87" in combined or "MLDSA87" in combined:
+        status = "cnsa2-approved"
+    elif "ML-DSA" in combined or "SLH-DSA" in combined:
+        status = "pqc-nist-non-cnsa2"
+    elif "SHA1" in combined or "MD5" in combined:
+        status = "broken-legacy"
+    else:
+        status = "quantum-vulnerable-2030"
+
+    return {
+        "subject": subj_m.group(1).strip() if subj_m else "",
+        "issuer": iss_m.group(1).strip() if iss_m else "",
+        "key_algorithm": pk,
+        "signature_algorithm": sig,
+        "not_after": na_str,
+        "days_until_expiry": days_left,
+        "cnsa2_status": status,
+    }
 
 
 def probe_endpoint(
@@ -216,6 +282,8 @@ def probe_endpoint(
     proj_cnsa2_f2 = (CNSA2_F2_BASE_1CERT + max(0, depth - 1) * CNSA2_F2_PER_EXTRA_CERT) if depth else 0
     proj_cnsa2_segs = math.ceil(proj_cnsa2_f2 / ETH_MSS_BYTES) if proj_cnsa2_f2 else 0
     proj_cnsa2_overflow = max(0, proj_cnsa2_f2 - IW10_BYTES)
+    extra_rtts = 0 if proj_cnsa2_f2 <= IW10_BYTES else (1 if proj_cnsa2_f2 <= IW10_BYTES * 3 else 2)
+    leaf_cert = _inspect_leaf_cert(meta.get("leaf_pem", ""), bin_path) if ok else {}
 
     return {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -233,6 +301,7 @@ def probe_endpoint(
         "pqc_client_hello_intolerant": pqc_ch_intolerant,
         "peer_signature_type": meta["peer_signature_type"],
         "cert_chain_depth": depth,
+        "leaf_certificate": leaf_cert,
         "flight1_client_hello_bytes": f1,
         "flight1_eth_segments": math.ceil(f1 / ETH_MSS_BYTES) if f1 else 0,
         "client_hello_fragments_mtu": f1 > ETH_MSS_BYTES,
@@ -247,10 +316,41 @@ def probe_endpoint(
             "projected_eth_segments": proj_cnsa2_segs,
             "breaches_iw10": proj_cnsa2_f2 > IW10_BYTES,
             "iw10_overflow_bytes": proj_cnsa2_overflow,
+            "estimated_extra_rtts": extra_rtts,
             "plants_mtc_h24_flight2_bytes": PLANTS_MTC_H24_F2_BYTES if depth else 0,
+            "plants_mtc_savings_bytes": max(0, proj_cnsa2_f2 - PLANTS_MTC_H24_F2_BYTES) if depth else 0,
             "plants_mtc_fits_iw10": True if depth else False,
         },
     }
+
+
+def probe_fleet(
+    endpoints: list[str],
+    *,
+    groups: str | None = None,
+    timeout: float = 10.0,
+    concurrency: int = 8,
+    ossl: str | None = None,
+) -> list[dict[str, Any]]:
+    """Concurrently probe multiple host[:port] endpoints while preserving input order."""
+    if not endpoints:
+        return []
+    bin_path = ossl or find_openssl()
+
+    def _one(ep: str) -> dict[str, Any]:
+        ep = ep.strip()
+        if ":" in ep and not ep.startswith("["):
+            host, port_s = ep.rsplit(":", 1)
+            port = int(port_s)
+        else:
+            host, port = ep, 443
+        return probe_endpoint(host, port, groups=groups, timeout=timeout, ossl=bin_path)
+
+    workers = max(1, min(concurrency, len(endpoints)))
+    if workers == 1:
+        return [_one(ep) for ep in endpoints]
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        return list(ex.map(_one, endpoints))
 
 
 def run_selftest(ossl: str | None = None) -> dict[str, Any]:
