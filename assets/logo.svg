@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="zencrypt">
+  <defs>
+    <linearGradient id="zc_bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0e1a29"/>
+      <stop offset="100%" stop-color="#04080e"/>
+    </linearGradient>
+    <linearGradient id="zc_rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.38"/>
+      <stop offset="55%" stop-color="#1d3652" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#d9a84e" stop-opacity="0.26"/>
+    </linearGradient>
+    <!-- 6-Facet Machined Cyan Bevel Ring (identical physical architecture to zenverify & zencage) -->
+    <linearGradient id="zc_c1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#93e2ff"/>
+      <stop offset="100%" stop-color="#29b3f0"/>
+    </linearGradient>
+    <linearGradient id="zc_c2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4cc6fb"/>
+      <stop offset="100%" stop-color="#147db5"/>
+    </linearGradient>
+    <linearGradient id="zc_c3" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1b8bc7"/>
+      <stop offset="100%" stop-color="#0d4f7c"/>
+    </linearGradient>
+    <linearGradient id="zc_c4" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#116799"/>
+      <stop offset="100%" stop-color="#083657"/>
+    </linearGradient>
+    <linearGradient id="zc_c5" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d507d"/>
+      <stop offset="100%" stop-color="#072c47"/>
+    </linearGradient>
+    <linearGradient id="zc_c6" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0a3e63"/>
+      <stop offset="100%" stop-color="#062138"/>
+    </linearGradient>
+    <radialGradient id="zc_glow" cx="50%" cy="48%" r="48%">
+      <stop offset="0%" stop-color="#e2ae4f" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#38bdf8" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#050b12" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="zc_gold_hi" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffeaad"/>
+      <stop offset="55%" stop-color="#e5b04d"/>
+      <stop offset="100%" stop-color="#ba8022"/>
+    </linearGradient>
+    <linearGradient id="zc_gold_sh" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#cb922f"/>
+      <stop offset="100%" stop-color="#7c5112"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="240" height="240" rx="52" fill="url(#zc_bg)"/>
+  <rect x="1.5" y="1.5" width="237" height="237" rx="50.5" fill="none" stroke="url(#zc_rim)" stroke-width="2"/>
+
+  <!-- Recessed Vault Chamber + Subtle Warm/Cool Depth Glow -->
+  <polygon points="120.0,58.0 173.69,89.0 173.69,151.0 120.0,182.0 66.31,151.0 66.31,89.0" fill="#060e18"/>
+  <circle cx="120" cy="118" r="56" fill="url(#zc_glow)"/>
+
+  <!-- 6 Individually Shaded Cyan Bevel Facets -->
+  <polygon points="120.0,38.0 120.0,58.0 66.31,89.0 48.99,79.0" fill="url(#zc_c1)"/>
+  <polygon points="120.0,38.0 191.01,79.0 173.69,89.0 120.0,58.0" fill="url(#zc_c2)"/>
+  <polygon points="48.99,79.0 66.31,89.0 66.31,151.0 48.99,161.0" fill="url(#zc_c3)"/>
+  <polygon points="191.01,79.0 191.01,161.0 173.69,151.0 173.69,89.0" fill="url(#zc_c4)"/>
+  <polygon points="48.99,161.0 66.31,151.0 120.0,182.0 120.0,202.0" fill="url(#zc_c5)"/>
+  <polygon points="191.01,161.0 120.0,202.0 120.0,182.0 173.69,151.0" fill="url(#zc_c6)"/>
+
+  <!-- Sculpted 3D Beveled Gold Hexagonal Vault Keyhole -->
+  <polygon points="120,76 98,89 98,114 111,121 104,160 120,165" fill="url(#zc_gold_hi)"/>
+  <polygon points="120,76 142,89 142,114 129,121 136,160 120,165" fill="url(#zc_gold_sh)"/>
+  <polyline points="120,76 98,89 98,114" fill="none" stroke="#fff6db" stroke-width="1.6" stroke-opacity="0.8"/>
+  <polygon points="120.0,91.5 129.09,96.75 129.09,107.25 120.0,112.5 110.91,107.25 110.91,96.75" fill="#060e18" stroke="#f5d482" stroke-width="1.2" stroke-opacity="0.55"/>
+
+  <!-- Outer Top Specular Edge -->
+  <polyline points="48.99,79.0 120.0,38.0 191.01,79.0" fill="none" stroke="#d4f4ff" stroke-width="1.6" stroke-opacity="0.72" stroke-linejoin="round"/>
+</svg>

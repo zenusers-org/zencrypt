@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/logo.svg" alt="zencrypt" width="64" height="64" />
+</p>
+
 # zencrypt
 
 Deterministic verification for post-quantum cryptography across compiled binaries, live TLS endpoints, and cryptographic inventories. Zero external Python dependencies (`Apache-2.0`).
