@@ -413,6 +413,84 @@ entry_taint_source:
         self.assertFalse(r2.is_constant_time, "Expected taint-source seeding from RAND_bytes to catch secret je")
         self.assertEqual(r2.violations[0].kind, "CT-BRANCH")
 
+    def test_i386_sret_callee_pop_and_interproc_struct_inline_secret(self) -> None:
+        # 1. Verify i386 SysV struct-return callee (`retl $4`) does not drift caller esp_delta
+        asm_sret = """
+.text
+.globl make_pair
+make_pair:
+    movl 4(%esp), %eax
+    movl $0, (%eax)
+    retl $4
+.globl caller_sret
+caller_sret:
+    subl $32, %esp
+    movl 36(%esp), %edx
+    movl %edx, 24(%esp)
+    movl 40(%esp), %ecx
+    movl (%ecx), %esi
+    movl %esi, 20(%esp)
+    subl $4, %esp
+    leal 12(%esp), %eax
+    pushl %eax
+    calll make_pair
+    addl $4, %esp
+    movl 24(%esp), %ebp
+    movl (%ebp), %eax
+    addl $32, %esp
+    retl
+"""
+        f_sret = parse_functions_from_asm(asm_sret, "i586")
+        r_sret = analyze_function(
+            "caller_sret",
+            f_sret["caller_sret"][0],
+            "i586",
+            SecretSpec(secret_deref_args=frozenset({1})),
+            callee_table=f_sret,
+        )
+        self.assertTrue(r_sret.is_constant_time, f"retl $4 sret pop must preserve stack slot alignment: {r_sret.violations}")
+
+        # 2. Verify caller filling struct inline secret buffer (+4) propagates through callee ctx+4
+        asm_ctx = """
+.text
+.globl inner_lookup
+inner_lookup:
+    pushl %ebp
+    movl %esp, %ebp
+    movl 8(%ebp), %eax
+    addl $4, %eax
+    movl (%eax), %ecx
+    movl (%edx,%ecx,4), %eax
+    popl %ebp
+    retl
+.globl outer_ctx
+outer_ctx:
+    pushl %ebp
+    movl %esp, %ebp
+    subl $48, %esp
+    leal -32(%ebp), %eax
+    addl $4, %eax
+    pushl %eax
+    calll RAND_bytes
+    addl $4, %esp
+    leal -32(%ebp), %eax
+    pushl %eax
+    calll inner_lookup
+    addl $4, %esp
+    leave
+    retl
+"""
+        f_ctx = parse_functions_from_asm(asm_ctx, "i586")
+        r_ctx = analyze_function(
+            "outer_ctx",
+            f_ctx["outer_ctx"][0],
+            "i586",
+            SecretSpec(taint_source_prefixes=frozenset({"rand_bytes"})),
+            callee_table=f_ctx,
+        )
+        self.assertFalse(r_ctx.is_constant_time, "Expected inline secret struct field (+4) to propagate into callee")
+        self.assertEqual(r_ctx.violations[0].kind, "CT-MEM")
+
 
 if __name__ == "__main__":
     unittest.main()
