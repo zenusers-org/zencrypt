@@ -24,6 +24,8 @@ from zencrypt.ct_analyzer import (
     parse_functions_from_asm,
     scan_binary_symbol,
 )
+from zencrypt.diff import auto_diff
+from zencrypt.init_repo import GITHUB_WORKFLOW_TEMPLATE, discover_repo_targets, render_zencrypt_toml
 from zencrypt.report import render_readiness_dossier
 from zencrypt.sarif import build_sarif
 from zencrypt.tls_probe import find_openssl, openssl_version_info, probe_fleet, run_selftest
@@ -65,7 +67,16 @@ def _run_ct_job(
                     if symbol not in funcs:
                         raise KeyError(f"Symbol {symbol!r} not found in {target} ({comp} {arch} {opt})")
                     ins, bar = funcs[symbol]
-                    results.append(analyze_function(f"{symbol}[{comp_tag}{opt}]", ins, arch, spec, inline_asm_barriers=bar))
+                    results.append(
+                        analyze_function(
+                            f"{symbol}[{comp_tag}{opt}]",
+                            ins,
+                            arch,
+                            spec,
+                            inline_asm_barriers=bar,
+                            callee_table=funcs,
+                        )
+                    )
     else:
         arch = archs[0] if archs else "auto"
         results.append(scan_binary_symbol(target, symbol, arch, spec))
@@ -256,6 +267,43 @@ def cmd_barriers(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_diff(args: argparse.Namespace) -> int:
+    """Compare baseline vs current CT, TLS, or CBOM JSON snapshots and fail on regressions."""
+    base_obj = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+    curr_obj = json.loads(Path(args.current).read_text(encoding="utf-8"))
+    res = auto_diff(base_obj, curr_obj)
+    if args.out:
+        Path(args.out).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        s = res["summary"]
+        print(f"[zencrypt diff] kind={res['kind']} regressions={s['regressions']} improvements/fixes={s.get('fixes', s.get('improvements', 0))}")
+        for r in res.get("regressions", []):
+            print(f"    ! REGRESSION {r['kind']}: {r}")
+        for f in res.get("fixes", res.get("improvements", [])):
+            print(f"    + IMPROVED   {f['kind']}: {f}")
+    return 1 if res["has_regressions"] else 0
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    """Auto-discover C/C++ crypto targets in a repository and scaffold zencrypt.toml (+ GitHub Actions CI)."""
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        print(f"zencrypt init: directory not found: {root}", file=sys.stderr)
+        return 2
+    targets = discover_repo_targets(root, max_targets=args.limit)
+    toml_path = Path(args.out) if args.out else (root / "zencrypt.toml")
+    toml_path.write_text(render_zencrypt_toml(targets), encoding="utf-8")
+    print(f"[zencrypt init] Discovered {len(targets)} secret-path C symbol(s) -> {toml_path}")
+    if args.workflow:
+        wf_path = root / ".github" / "workflows" / "zencrypt.yml"
+        wf_path.parent.mkdir(parents=True, exist_ok=True)
+        wf_path.write_text(GITHUB_WORKFLOW_TEMPLATE, encoding="utf-8")
+        print(f"[zencrypt init] Wrote GitHub Actions workflow -> {wf_path}")
+    return 0
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     ct_data = json.loads(Path(args.ct).read_text(encoding="utf-8")) if args.ct else []
     tls_data = json.loads(Path(args.tls).read_text(encoding="utf-8")) if args.tls else []
@@ -427,6 +475,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_bar = sub.add_parser("barriers", help="Emit portable C11 constant-time register-barrier header (zencrypt_ct.h)")
     p_bar.add_argument("--out", default="", help="Output header path (defaults to stdout)")
     p_bar.set_defaults(func=cmd_barriers)
+
+    p_diff = sub.add_parser("diff", help="Diff baseline vs current CT, TLS, or CBOM JSON outputs and exit 1 on regressions")
+    p_diff.add_argument("baseline", help="Path to baseline JSON snapshot")
+    p_diff.add_argument("current", help="Path to current JSON snapshot")
+    p_diff.add_argument("--out", default="", help="Optional JSON diff output path")
+    p_diff.add_argument("--json", action="store_true", help="Print JSON diff to stdout")
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_init = sub.add_parser("init", help="Auto-discover C/C++ crypto symbols in a repo and generate zencrypt.toml (+ CI workflow)")
+    p_init.add_argument("path", nargs="?", default=".", help="Repository root directory")
+    p_init.add_argument("--out", default="", help="Output zencrypt.toml path (default: <path>/zencrypt.toml)")
+    p_init.add_argument("--limit", type=int, default=24, help="Max auto-discovered functions")
+    p_init.add_argument("--workflow", action="store_true", help="Also scaffold .github/workflows/zencrypt.yml")
+    p_init.set_defaults(func=cmd_init)
 
     p_rep = sub.add_parser("report", help="Generate a print-ready HTML CNSA 2.0 Readiness Assessment Dossier")
     p_rep.add_argument("--org-name", default="Target Organization", help="Organization or system name")

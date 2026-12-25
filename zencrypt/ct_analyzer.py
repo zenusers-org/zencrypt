@@ -1515,6 +1515,45 @@ def _step_riscv64(
             ptr_sec.discard(dst)
 
 
+def _extract_direct_call_target(ins: Instruction, arch: str, callee_table: dict[str, tuple[list[Instruction], int]]) -> str | None:
+    """Return normalized callee symbol if instruction calls or tail-calls a symbol in callee_table."""
+    m = ins.mnemonic
+    ops = ins.operands
+    if not ops:
+        return None
+    raw_tgt = ""
+    if arch == "arm64" and m in ("bl", "b"):
+        raw_tgt = ops[0]
+    elif arch == "armv7" and m in ("bl", "blx", "b"):
+        raw_tgt = ops[0]
+    elif arch == "riscv64" and m in ("call", "tail", "jal", "j"):
+        raw_tgt = ops[-1]
+    elif arch in ("x86_64", "i586") and m in ("call", "callq", "calll", "jmp", "jmpq", "jmpl"):
+        if not ops[0].startswith("*"):
+            raw_tgt = ops[0]
+    if not raw_tgt:
+        return None
+    cand = raw_tgt.strip().split("@", 1)[0]
+    if cand in callee_table:
+        return cand
+    stripped = cand[1:] if (cand.startswith("_") and arch in ("arm64", "x86_64")) else cand
+    if stripped in callee_table:
+        return stripped
+    return None
+
+
+def _abi_arg_regs(arch: str) -> tuple[list[str], str]:
+    if arch == "arm64":
+        return ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"], "r0"
+    if arch == "x86_64":
+        return ["rdi", "rsi", "rdx", "rcx", "r8", "r9"], "rax"
+    if arch == "armv7":
+        return ["r0", "r1", "r2", "r3"], "r0"
+    if arch == "riscv64":
+        return ["x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17"], "x10"
+    return [], "rax"
+
+
 def analyze_function(
     symbol: str,
     insns: list[Instruction],
@@ -1522,8 +1561,10 @@ def analyze_function(
     spec: SecretSpec,
     *,
     inline_asm_barriers: int = 0,
+    callee_table: dict[str, tuple[list[Instruction], int]] | None = None,
+    _call_stack: frozenset[str] = frozenset(),
 ) -> AnalysisResult:
-    """Run fixpoint CFG secret-taint analysis and collect all ISA CT violations."""
+    """Run fixpoint CFG secret-taint analysis (with inter-procedural call-graph propagation)."""
     blocks, succs = _build_cfg(insns, arch)
     if not blocks:
         return AnalysisResult(symbol, arch, 0, 0, 0, 0, 0, [], inline_asm_barriers, 0)
@@ -1541,6 +1582,8 @@ def analyze_function(
     in_queue = set(worklist)
     max_iters = max(200, n_bb * 40)
     iters = 0
+    interproc_cache: dict[tuple[str, frozenset[int], frozenset[int]], AnalysisResult] = {}
+    abi_regs, ret_reg = _abi_arg_regs(arch)
 
     def exec_block(bi: int, record: bool, violations: list[Violation], counters: dict[str, int]) -> tuple[set[str], set[str], int]:
         s = set(in_sec[bi])
@@ -1563,8 +1606,6 @@ def analyze_function(
                 if exit_cond is not None and idx_i < len(blk) - 1:
                     _, ic = _armv7_split_cond(ins.mnemonic)
                     if ic == exit_cond:
-                        # Still validate that an exit-predicated op isn't leaking memory,
-                        # without polluting fall-through register taint.
                         s_tmp, p_tmp = set(s), set(p)
                         _step_armv7(ins, s_tmp, p_tmp, record, violations, counters)
                         for v_new in violations[before_v:]:
@@ -1580,6 +1621,55 @@ def analyze_function(
                 _step_riscv64(ins, s, p, record, violations, counters)
             else:
                 esp_d = _step_x86(ins, arch, s, p, record, violations, counters, esp_d)
+
+            # Inter-procedural call-graph resolution for internal calls & tail-calls
+            if callee_table:
+                callee = _extract_direct_call_target(ins, arch, callee_table)
+                if callee and callee not in _call_stack and callee != symbol.split("[", 1)[0]:
+                    if arch == "i586":
+                        c_sec = frozenset(k for k in range(4) if f"stack:rsp:{4 * k - esp_d}" in s)
+                        c_ptr = frozenset(k for k in range(4) if f"stack:rsp:{4 * k - esp_d}" in p)
+                    else:
+                        c_sec = frozenset(k for k, reg in enumerate(abi_regs) if reg in s)
+                        c_ptr = frozenset(k for k, reg in enumerate(abi_regs) if reg in p)
+                    if c_sec or c_ptr:
+                        cache_key = (callee, c_sec, c_ptr)
+                        if cache_key not in interproc_cache:
+                            c_ins, c_bar = callee_table[callee]
+                            interproc_cache[cache_key] = analyze_function(
+                                callee,
+                                c_ins,
+                                arch,
+                                SecretSpec(secret_args=c_sec, secret_deref_args=c_ptr),
+                                inline_asm_barriers=c_bar,
+                                callee_table=callee_table,
+                                _call_stack=_call_stack | {symbol.split("[", 1)[0]},
+                            )
+                        sub_res = interproc_cache[cache_key]
+                        # Return value from secret-dependent callee is conservatively secret
+                        s.add(ret_reg)
+                        p.discard(ret_reg)
+                        if record and sub_res.violations:
+                            existing = {(v.kind, v.instruction, v.address) for v in violations}
+                            for sv in sub_res.violations:
+                                sig = (sv.kind, sv.instruction, f"{callee}:{sv.address}")
+                                if sig not in existing:
+                                    existing.add(sig)
+                                    violations.append(
+                                        Violation(
+                                            sv.kind,
+                                            sv.instruction,
+                                            sv.mnemonic,
+                                            f"{callee}:{sv.address}",
+                                            f"[via {callee}] {sv.reason}",
+                                            sv.tainted_inputs,
+                                            sv.source_file,
+                                            sv.source_line,
+                                            sv.source_col,
+                                            sv.remediation,
+                                        )
+                                    )
+
             if record and len(violations) > before_v:
                 for v_new in violations[before_v:]:
                     if not v_new.source_file:

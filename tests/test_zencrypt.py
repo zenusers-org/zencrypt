@@ -280,5 +280,68 @@ class TestTLSProbe(unittest.TestCase):
         self.assertEqual(rc, 1)
 
 
+class TestV040InterprocDiffInit(unittest.TestCase):
+    def test_interprocedural_call_graph_catches_leaky_noinline_callee(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "interproc.c"
+            src.write_text(
+                "#include <stdint.h>\n"
+                "__attribute__((noinline)) uint32_t leaky_helper(uint32_t s, const uint32_t *tbl) {\n"
+                "    return tbl[s & 15u] + (1000003u / (s | 1u));\n"
+                "}\n"
+                "uint32_t outer_entry(uint32_t secret, const uint32_t *tbl) {\n"
+                "    return leaky_helper(secret, tbl) ^ 0x55u;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            asm = compile_to_asm(src, "arm64", "-O2")
+            funcs = parse_functions_from_asm(asm, "arm64")
+            ins, bar = funcs["outer_entry"]
+            res = analyze_function(
+                "outer_entry",
+                ins,
+                "arm64",
+                SecretSpec(secret_args=frozenset({0})),
+                inline_asm_barriers=bar,
+                callee_table=funcs,
+            )
+            self.assertFalse(res.is_constant_time, "Inter-procedural CT must catch leak inside noinline callee")
+            self.assertIn("via leaky_helper", res.violations[0].reason)
+
+    def test_diff_regression_and_fix_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            base_p = d / "base.json"
+            curr_p = d / "curr.json"
+            base_p.write_text(json.dumps([
+                {"symbol": "f_ok", "arch": "arm64", "is_constant_time": True, "violations": [], "instruction_count": 10},
+                {"symbol": "f_bad", "arch": "i586", "is_constant_time": False, "violations": [{"kind": "CT-BRANCH", "instruction": "jl .L1"}], "instruction_count": 12},
+            ]), encoding="utf-8")
+            curr_p.write_text(json.dumps([
+                {"symbol": "f_ok", "arch": "arm64", "is_constant_time": False, "violations": [{"kind": "CT-BRANCH", "instruction": "cbz w0, L1"}], "instruction_count": 11},
+                {"symbol": "f_bad", "arch": "i586", "is_constant_time": True, "violations": [], "instruction_count": 14},
+            ]), encoding="utf-8")
+            out_p = d / "diff.json"
+            rc = cli_main(["diff", str(base_p), str(curr_p), "--out", str(out_p)])
+            self.assertEqual(rc, 1)
+            diff_res = json.loads(out_p.read_text(encoding="utf-8"))
+            self.assertEqual(diff_res["summary"]["regressions"], 1)
+            self.assertEqual(diff_res["summary"]["fixes"], 1)
+
+    def test_init_discovers_repo_targets_and_writes_workflow(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "kem.c").write_text(
+                "#include <stdint.h>\n"
+                "uint32_t mlkem_csubq_demo(uint32_t a) { return a; }\n",
+                encoding="utf-8",
+            )
+            rc = cli_main(["init", str(d), "--workflow"])
+            self.assertEqual(rc, 0)
+            toml_txt = (d / "zencrypt.toml").read_text(encoding="utf-8")
+            self.assertIn("mlkem_csubq_demo", toml_txt)
+            self.assertTrue((d / ".github" / "workflows" / "zencrypt.yml").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

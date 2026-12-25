@@ -8,8 +8,8 @@ Deterministic post-quantum verification across compiled binaries, live TLS 1.3 f
 
 ## Capabilities
 
-- **`zencrypt ct`** — Intra-procedural CFG fixpoint constant-time verifier across **five ISAs** (`arm64`, `x86_64`, `armv7`, `i586`, `riscv64` RV64GC + Zicond). Supports C/C++ cross-compilation (`--compiler clang,gcc` with zero-codegen-diff DWARF `.loc` exact `file:line:col` attribution) and compiled ELF/Mach-O binaries (`--arch auto` header detection, `--auto-pqc` with `nm -D` stripped-`.so` fallback). Emits **OASIS SARIF 2.1.0** with exact source coordinates and ISA-aware remediation text.
-- **`zencrypt barriers`** — Emits a portable, zero-overhead C11/C99 register-barrier header (`zencrypt_ct.h`) verified constant-time across `arm64`, `x86_64`, `armv7`, `i586`, and `riscv64`.
+- **`zencrypt ct`** — Inter-procedural CFG fixpoint constant-time verifier across **five ISAs** (`arm64`, `x86_64`, `armv7`, `i586`, `riscv64` RV64GC + Zicond). Follows internal helper calls & tail-calls, compiles C/C++ with zero-codegen-diff DWARF `.loc` exact `file:line:col` attribution (`--compiler clang,gcc`), and auto-detects ELF/Mach-O binary architectures (`--arch auto`, `--auto-pqc` with `nm -D` stripped-`.so` fallback). Emits **OASIS SARIF 2.1.0** with source coordinates and ISA-aware remediation.
+- **`zencrypt diff` / `init` / `barriers`** — CI regression diff gate (`diff baseline.json current.json`), zero-config repo scaffolding (`init --workflow`), and portable C11 register-barrier header emission (`barriers --out zencrypt_ct.h`).
 - **`zencrypt tls`** — Concurrent live TLS 1.3 fleet probe (`--hosts-file`, `--concurrency`) measuring negotiated PQC KEMs (`X25519MLKEM768`, `MLKEM1024`), PQC ClientHello middlebox intolerance, live leaf X.509 certificate key/expiry compliance, exact Flight 1 / Flight 2 byte sizes, RFC 6928 `IW10` (`14,600 B`) overflow under CNSA 2.0 `ML-DSA-87`, and IETF PLANTS Merkle Tree Certificate savings — plus CI policy gates (`--fail-on no-pqc|iw10-breach|intolerant`).
 - **`zencrypt cbom`** — Scans compiled binaries (`nm` + linked crypto libraries via `otool -L`/`ldd`), X.509 certificates, TLS/infra configs (`.conf/.yaml/.tf`), package manifests (`Cargo.toml`, `go.mod`, `package.json`, `requirements.txt`), and source code (`C/C++/Rust/Go/Python/Java/JS/TS`) to generate a **CycloneDX 1.7** CBOM with NSA CNSA 2.0 & NIST IR 8547 deadlines (`--fail-on broken|quantum-vulnerable`).
 - **`zencrypt scan` / `report`** — Single-command CNSA 2.0 Readiness Assessment (`cbom` + binary `ct` + concurrent `tls` → dark/light-adaptive, print-ready HTML Dossier with executive readiness score, inline pure-SVG charts, prioritized remediation roadmap, SARIF 2.1.0, and CycloneDX 1.7).
@@ -46,12 +46,18 @@ python3 -m zencrypt scan \
   --host cloudflare.com --host github.com \
   --org-name "Production Gateway" \
   --cyclonedx cbom.cdx.json --sarif ct.sarif --out cnsa2_dossier.html
+
+# 8. Scaffold zencrypt.toml + GitHub Actions CI for any C/C++ repository
+python3 -m zencrypt init . --workflow
+
+# 9. Diff two CT / TLS / CBOM snapshots in CI (exits 1 strictly on regressions)
+python3 -m zencrypt diff baseline.json current.json
 ```
 
 ## GitHub Actions CI
 
 ```yaml
-- uses: zenusers-org/zencrypt@v0.3.0
+- uses: zenusers-org/zencrypt@v0.4.0
   with:
     config: zencrypt.toml
     sarif: zencrypt-ct.sarif
