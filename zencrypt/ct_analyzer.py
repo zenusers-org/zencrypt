@@ -38,9 +38,11 @@ from zencrypt.barriers import remediation_for_violation
 
 @dataclass(frozen=True)
 class SecretSpec:
-    """Declares which 0-indexed C arguments carry secret values vs secret buffers."""
+    """Declares secret scalar args, secret buffer args, struct pointer-to-secret fields, and taint-source calls."""
     secret_args: frozenset[int] = frozenset()
     secret_deref_args: frozenset[int] = frozenset()
+    taint_source_prefixes: frozenset[str] = frozenset()
+    secret_field_derefs: frozenset[tuple[int, int]] = frozenset()  # (arg_idx, byte_offset) -> field holds ptr_to_secret
 
 
 @dataclass
@@ -82,6 +84,8 @@ class AnalysisResult:
     violations: list[Violation] = field(default_factory=list)
     inline_asm_barriers: int = 0
     stack_spills: int = 0
+    return_is_secret: bool = False
+    return_is_ptr_secret: bool = False
 
     @property
     def is_constant_time(self) -> bool:
@@ -557,7 +561,10 @@ def _mem_slot_key(expr: str, arch: str, esp_delta: int = 0) -> str | None:
         m = re.fullmatch(r"\[\s*(sp|r11|fp)\s*(?:,\s*#?(-?(?:0x)?[0-9a-f]+))?\s*\]!?", e)
         if m:
             off = int(m.group(2), 0) if m.group(2) else 0
-            return f"stack:{m.group(1)}:{off}"
+            reg = "sp" if m.group(1) == "sp" else "fp"
+            if reg == "sp":
+                return f"stack:sp:{off - esp_delta}"
+            return f"stack:fp:{off}"
     elif arch == "riscv64":
         m = re.fullmatch(r"(-?(?:0x)?[0-9a-f]+)?\(\s*(sp|x2|s0|fp|x8)\s*\)", e)
         if m:
@@ -614,6 +621,8 @@ def _build_cfg(insns: list[Instruction], arch: str) -> tuple[list[list[Instructi
             if m == "bx" and ins.operands and ins.operands[0].lower() == "lr":
                 return True, False, None
             if m == "pop" and any("pc" in o.lower() for o in ins.operands):
+                return True, False, None
+            if m == "ldr" and ins.operands and ins.operands[0].strip().lower() == "pc":
                 return True, False, None
             if m == "b":
                 return True, False, ins.operands[0] if ins.operands else None
@@ -724,6 +733,28 @@ def _initial_taint(arch: str, spec: SecretSpec, insns: list[Instruction]) -> tup
     return sec, ptr_sec
 
 
+def _extract_base_and_offset(expr: str, arch: str) -> tuple[str | None, int]:
+    """Parse simple `[base, #off]` or `off(%base)` memory operand into (canonical_reg, byte_offset)."""
+    e = expr.strip().lower()
+    if arch == "arm64":
+        m = re.fullmatch(r"\[\s*([xw]\d{1,2}|sp|fp)\s*(?:,\s*#?(-?(?:0x)?[0-9a-f]+))?\s*\]!?", e)
+        if m:
+            return norm_arm64_reg(m.group(1)), (int(m.group(2), 0) if m.group(2) else 0)
+    elif arch == "armv7":
+        m = re.fullmatch(r"\[\s*(r1[0-5]|r[0-9]|sp|fp|ip)\s*(?:,\s*#?(-?(?:0x)?[0-9a-f]+))?\s*\]!?", e)
+        if m:
+            return norm_armv7_reg(m.group(1)), (int(m.group(2), 0) if m.group(2) else 0)
+    elif arch == "riscv64":
+        m = re.fullmatch(r"(-?(?:0x)?[0-9a-f]+)?\(\s*([a-z0-9]+)\s*\)", e)
+        if m:
+            return norm_riscv_reg(m.group(2)), (int(m.group(1), 0) if m.group(1) else 0)
+    else:
+        m = re.fullmatch(r"(-?(?:0x)?[0-9a-f]+)?\(\s*%([a-z0-9]+)\s*\)", e)
+        if m:
+            return norm_x86_reg(m.group(2)), (int(m.group(1), 0) if m.group(1) else 0)
+    return None, 0
+
+
 def _step_arm64(
     ins: Instruction,
     sec: set[str],
@@ -731,10 +762,12 @@ def _step_arm64(
     record_violations: bool,
     violations: list[Violation],
     counters: dict[str, int],
+    field_map: dict[str, set[int]] | None = None,
 ) -> None:
     m = ins.mnemonic
     ops = ins.operands
     base_m = m.split(".")[0]
+    fmap = field_map if field_map is not None else {}
 
     # Branches
     if m in ARM64_COND_BRANCHES:
@@ -842,9 +875,13 @@ def _step_arm64(
                 loaded_ptr = True
         if any(r in ptr_sec for r in addr_regs):
             loaded_sec = True
+        b_reg, b_off = _extract_base_and_offset(mem_expr, "arm64")
+        if b_reg and b_reg in fmap and b_off in fmap[b_reg]:
+            loaded_ptr = True
         for d in dsts:
             if not d or d == "zero":
                 continue
+            fmap.pop(d, None)
             if loaded_sec:
                 sec.add(d)
                 ptr_sec.discard(d)
@@ -908,6 +945,14 @@ def _step_arm64(
         src_is_sec = True
 
     if dst and dst != "zero":
+        if base_m == "mov" and len(ops) == 2:
+            src0 = norm_arm64_reg(ops[1].split(".")[0])
+            if src0 and src0 in fmap:
+                fmap[dst] = set(fmap[src0])
+            else:
+                fmap.pop(dst, None)
+        else:
+            fmap.pop(dst, None)
         if src_is_sec:
             sec.add(dst)
             ptr_sec.discard(dst)
@@ -926,6 +971,32 @@ def _step_arm64(
             sec.discard("FLAGS")
 
 
+def _slot_in_ranges(slot_key: str, ranges: set[tuple[str, int, int]]) -> bool:
+    """Return True if canonical stack/global slot falls inside any secret byte interval."""
+    if not ranges or not slot_key.startswith("stack:"):
+        return False
+    parts = slot_key.split(":")
+    if len(parts) != 3:
+        return False
+    base = parts[1]
+    try:
+        off = int(parts[2])
+    except ValueError:
+        return False
+    for rb, rlo, rhi in ranges:
+        if rb == base and rlo <= off < rhi:
+            return True
+    return False
+
+
+def _addr_in_ranges(addr: tuple[str, int], ranges: set[tuple[str, int, int]]) -> bool:
+    base, off = addr
+    for rb, rlo, rhi in ranges:
+        if rb == base and rlo <= off < rhi:
+            return True
+    return False
+
+
 def _step_x86(
     ins: Instruction,
     arch: str,
@@ -935,16 +1006,89 @@ def _step_x86(
     violations: list[Violation],
     counters: dict[str, int],
     esp_delta: int = 0,
+    addr_map: dict[str, tuple[str, int]] | None = None,
+    sec_ranges: set[tuple[str, int, int]] | None = None,
+    field_map: dict[str, set[int]] | None = None,
 ) -> int:
     m = ins.mnemonic
     ops = ins.operands
     ptr_sz = 4 if arch == "i586" else 8
+    amap = addr_map if addr_map is not None else {}
+    sranges = sec_ranges if sec_ranges is not None else set()
+    fmap = field_map if field_map is not None else {}
 
-    # Track stack pointer delta for exact cdecl / frame slot resolution
+    def _slot_taint(slot_k: str) -> tuple[bool, bool]:
+        if slot_k in sec or _slot_in_ranges(slot_k, sranges):
+            return True, False
+        if slot_k in ptr_sec:
+            return False, True
+        return False, False
+
+    def _eval_src(op: str) -> tuple[bool, bool, tuple[str, int] | None]:
+        if _is_x86_mem(op):
+            slot = _mem_slot_key(op, arch, esp_delta)
+            if slot:
+                ss, sp = _slot_taint(slot)
+                return ss, sp, amap.get(slot)
+            regs = extract_x86_regs(op)
+            if any(r in sec for r in regs):
+                return True, False, None
+            if any(r in ptr_sec for r in regs):
+                return True, False, None
+            return False, False, None
+        # Global immediate address ($0x804...)
+        m_imm = re.fullmatch(r"\$(0x[0-9a-f]+|\d+)", op.strip(), re.I)
+        if m_imm:
+            val = int(m_imm.group(1), 0)
+            gkey = f"global:{val}"
+            if gkey in sec or _addr_in_ranges(("global", val), sranges):
+                return False, True, ("global", val)
+            return False, False, ("global", val) if val >= 0x10000 else None
+        r = norm_x86_reg(op)
+        if r:
+            return (r in sec), (r in ptr_sec), amap.get(r)
+        return False, False, None
+
+    # Track stack pointer delta AND propagate taint/addresses across push/pop/leave
     if m in ("pushl", "pushq", "push"):
-        return esp_delta + ptr_sz
+        s_sec, s_ptr, s_addr = _eval_src(ops[0]) if ops else (False, False, None)
+        new_delta = esp_delta + ptr_sz
+        slot_k = f"stack:rsp:{-new_delta}"
+        if s_sec:
+            sec.add(slot_k)
+            ptr_sec.discard(slot_k)
+        elif s_ptr:
+            ptr_sec.add(slot_k)
+            sec.discard(slot_k)
+        else:
+            sec.discard(slot_k)
+            ptr_sec.discard(slot_k)
+        if s_addr is not None:
+            amap[slot_k] = s_addr
+        else:
+            amap.pop(slot_k, None)
+        return new_delta
     if m in ("popl", "popq", "pop"):
+        slot_k = f"stack:rsp:{-esp_delta}"
+        dst_r = norm_x86_reg(ops[0]) if ops else None
+        if dst_r:
+            ss, sp = _slot_taint(slot_k)
+            if ss:
+                sec.add(dst_r)
+                ptr_sec.discard(dst_r)
+            elif sp:
+                ptr_sec.add(dst_r)
+                sec.discard(dst_r)
+            else:
+                sec.discard(dst_r)
+                ptr_sec.discard(dst_r)
+            if slot_k in amap:
+                amap[dst_r] = amap[slot_k]
+            else:
+                amap.pop(dst_r, None)
         return max(0, esp_delta - ptr_sz)
+    if m in ("leave", "leavel", "leaveq"):
+        return 0
     if m in ("subl", "subq", "sub") and len(ops) == 2 and ops[1].lower() in ("%esp", "%rsp"):
         m_imm = re.fullmatch(r"\$(-?(?:0x)?[0-9a-f]+)", ops[0], re.I)
         if m_imm:
@@ -953,6 +1097,8 @@ def _step_x86(
         m_imm = re.fullmatch(r"\$(-?(?:0x)?[0-9a-f]+)", ops[0], re.I)
         if m_imm:
             return max(0, esp_delta - int(m_imm.group(1), 0))
+    if m in ("andl", "andq", "and") and len(ops) == 2 and ops[1].lower() in ("%esp", "%rsp"):
+        return esp_delta
 
     # Conditional branch
     if m in X86_COND_BRANCHES:
@@ -1019,17 +1165,28 @@ def _step_x86(
         if _is_x86_mem(op):
             slot = _mem_slot_key(op, arch, esp_delta)
             if slot:
+                ss, sp = _slot_taint(slot)
                 if is_lea:
                     # Taking the address of a stack slot yields a public pointer to that slot's content
-                    return False, (slot in sec)
-                return (slot in sec), (slot in ptr_sec)
+                    return False, ss
+                return ss, sp
             regs = extract_x86_regs(op)
             if any(r in sec for r in regs):
                 return True, False
             if any(r in ptr_sec for r in regs):
                 # Reading memory through a pointer-to-secret yields secret data (unless lea)
                 return (not is_lea), is_lea
+            if not is_lea and fmap:
+                b_reg, b_off = _extract_base_and_offset(op, arch)
+                if b_reg and b_reg in fmap and b_off in fmap[b_reg]:
+                    return False, True
             return False, False
+        # Absolute memory reference (e.g. movzbl 0x804b040, %eax)
+        m_abs = re.fullmatch(r"(0x[0-9a-f]+)", op.strip(), re.I)
+        if m_abs:
+            val = int(m_abs.group(1), 0)
+            if _addr_in_ranges(("global", val), sranges):
+                return True, False
         r = norm_x86_reg(op)
         if r:
             return (r in sec), (r in ptr_sec)
@@ -1135,6 +1292,35 @@ def _step_x86(
                 sec.discard(dst_key)
                 ptr_sec.discard(dst_key)
 
+            # Track symbolic stack/global pointer addresses for taint-source resolution
+            if is_lea and len(src_ops) == 1:
+                slot_s = _mem_slot_key(src_ops[0], arch, esp_delta)
+                if slot_s and slot_s.startswith("stack:"):
+                    parts_s = slot_s.split(":")
+                    amap[dst_key] = (parts_s[1], int(parts_s[2]))
+                else:
+                    amap.pop(dst_key, None)
+            elif m.startswith("mov") and len(src_ops) == 1:
+                _, _, s_addr = _eval_src(src_ops[0])
+                if s_addr is not None:
+                    amap[dst_key] = s_addr
+                else:
+                    amap.pop(dst_key, None)
+                src_r = norm_x86_reg(src_ops[0])
+                if src_r and src_r in fmap:
+                    fmap[dst_key] = set(fmap[src_r])
+                else:
+                    fmap.pop(dst_key, None)
+            elif m.startswith("add") and len(src_ops) == 1 and dst_key in amap:
+                m_imm = re.fullmatch(r"\$(-?(?:0x)?[0-9a-f]+)", src_ops[0].strip(), re.I)
+                if m_imm:
+                    b0, o0 = amap[dst_key]
+                    amap[dst_key] = (b0, o0 + int(m_imm.group(1), 0))
+                else:
+                    amap.pop(dst_key, None)
+            else:
+                amap.pop(dst_key, None)
+
         # Arithmetic / bitwise x86 instructions update EFLAGS
         if m.startswith(("add", "sub", "adc", "sbb", "and", "or", "xor", "shl", "shr", "sar", "sal", "ror", "rol", "imul", "neg")):
             if any_sec:
@@ -1170,10 +1356,15 @@ def _step_armv7(
     record_violations: bool,
     violations: list[Violation],
     counters: dict[str, int],
-) -> None:
+    sp_delta: int = 0,
+    addr_map: dict[str, tuple[str, int]] | None = None,
+    sec_ranges: set[tuple[str, int, int]] | None = None,
+) -> int:
     m = ins.mnemonic
     ops = ins.operands
     base, cond = _armv7_split_cond(m)
+    amap = addr_map if addr_map is not None else {}
+    sranges = sec_ranges if sec_ranges is not None else set()
 
     # Conditional branch / conditional return
     if m in ARMV7_COND_BRANCHES or (base in ("b", "bx") and cond is not None):
@@ -1185,27 +1376,40 @@ def _step_armv7(
                 violations.append(Violation("CT-BRANCH", ins.raw, m, ins.address, f"Secret-dependent {m} on {r}", [r]))
         elif "FLAGS" in sec and record_violations:
             violations.append(Violation("CT-BRANCH", ins.raw, m, ins.address, f"Secret-dependent branch {m} on tainted CPSR flags", ["FLAGS"]))
-        return
+        return sp_delta
 
-    if base in ("b", "bx", "nop", "push") or (base == "pop" and cond is None):
-        return
+    if base == "push":
+        n_regs = len(extract_armv7_regs(",".join(ops)))
+        return sp_delta + 4 * max(1, n_regs)
+    if base == "pop" and cond is None:
+        n_regs = len(extract_armv7_regs(",".join(ops)))
+        return max(0, sp_delta - 4 * max(1, n_regs))
+    if base in ("b", "bx", "nop"):
+        return sp_delta
     if base == "pop" and cond is not None and any("pc" in o.lower() for o in ops):
         if record_violations:
             counters["branch_total"] += 1
         if "FLAGS" in sec and record_violations:
             violations.append(Violation("CT-BRANCH", ins.raw, m, ins.address, f"Secret-dependent conditional return {m}", ["FLAGS"]))
-        return
+        return sp_delta
+
+    # Track sp adjustments: sub sp, sp, #N / add sp, sp, #N
+    if base in ("sub", "add") and len(ops) == 3 and norm_armv7_reg(ops[0]) == "sp" and norm_armv7_reg(ops[1]) == "sp":
+        m_imm = re.fullmatch(r"#?(-?(?:0x)?[0-9a-f]+)", ops[2].strip(), re.I)
+        if m_imm:
+            delta = int(m_imm.group(1), 0)
+            return (sp_delta + delta) if base == "sub" else max(0, sp_delta - delta)
 
     # Calls (including __aeabi_uidiv division helper!)
     if base in ("bl", "blx"):
-        tgt = ops[0] if ops else ""
+        tgt = (ops[0] if ops else "") + " " + ins.raw
         tainted_args = [f"r{i}" for i in range(4) if f"r{i}" in sec]
         if any(h in tgt for h in ARMV7_DIV_HELPERS) and tainted_args:
             if record_violations:
                 counters["div_total"] += 1
-                violations.append(Violation("CT-DIV", ins.raw, m, ins.address, f"Software division helper {tgt} on secret operand", tainted_args))
+                violations.append(Violation("CT-DIV", ins.raw, m, ins.address, f"Software division helper {ops[0] if ops else ''} on secret operand", tainted_args))
             sec.add("r0")
-        return
+        return sp_delta
 
     # Hardware division
     if base in ARMV7_DIV_OPS:
@@ -1221,7 +1425,8 @@ def _step_armv7(
                 sec.add(dst)
             else:
                 sec.discard(dst)
-        return
+            amap.pop(dst, None)
+        return sp_delta
 
     # Comparisons
     if base in ("cmp", "cmn", "tst", "teq"):
@@ -1230,22 +1435,78 @@ def _step_armv7(
             sec.add("FLAGS")
         else:
             sec.discard("FLAGS")
-        return
+        return sp_delta
 
-    # Loads / Stores
+    # Multi-register loads/stores (ldm/ldmia/ldmib/ldmda/ldmdb/stm/stmia/stmib/stmda/stmdb)
+    if base.startswith(("ldm", "stm")) and len(ops) >= 2:
+        base_r = norm_armv7_reg(ops[0])
+        reg_list = extract_armv7_regs(",".join(ops[1:]))
+        if base_r and base_r in sec and record_violations:
+            violations.append(Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-dependent {m} base address ({base_r})", [base_r]))
+        if cond is not None and "FLAGS" in sec and record_violations:
+            violations.append(Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-predicated conditional {m}", ["FLAGS"]))
+        if base.startswith("ldm"):
+            loaded_sec = (base_r in ptr_sec) if base_r else False
+            for r in reg_list:
+                if r == "sp":
+                    continue
+                if loaded_sec:
+                    sec.add(r)
+                    ptr_sec.discard(r)
+                else:
+                    sec.discard(r)
+                    ptr_sec.discard(r)
+                amap.pop(r, None)
+        return sp_delta
+
+    # Dual-register loads/stores (ldrd / strd)
+    if base in ("ldrd", "strd") and len(ops) >= 3:
+        r_list = [norm_armv7_reg(ops[0]), norm_armv7_reg(ops[1])]
+        mem_expr = ",".join(ops[2:])
+        addr_regs = extract_armv7_regs(mem_expr)
+        tainted_addr = [r for r in addr_regs if r in sec]
+        if tainted_addr and record_violations:
+            violations.append(Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-dependent {m} address ({tainted_addr})", tainted_addr))
+        if cond is not None and "FLAGS" in sec and record_violations:
+            violations.append(Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-predicated conditional {m}", ["FLAGS"]))
+        slot = _mem_slot_key(mem_expr, "armv7", sp_delta)
+        if base == "ldrd":
+            loaded_sec = (bool(slot) and (slot in sec or _slot_in_ranges(slot, sranges))) or any(r in ptr_sec for r in addr_regs)
+            for d in r_list:
+                if not d:
+                    continue
+                if loaded_sec:
+                    sec.add(d)
+                    ptr_sec.discard(d)
+                else:
+                    sec.discard(d)
+                    ptr_sec.discard(d)
+                amap.pop(d, None)
+        elif slot:
+            if any(v in sec for v in r_list if v):
+                if record_violations:
+                    counters["stack_spills"] += 1
+                sec.add(slot)
+                ptr_sec.discard(slot)
+        return sp_delta
+
+    # Single-register Loads / Stores
     if base in ("ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "vldr"):
         if len(ops) < 2:
-            return
+            return sp_delta
         dst = norm_armv7_reg(ops[0])
         mem_expr = ",".join(ops[1:])
+        # Post-indexed stack pop `ldr pc, [sp], #4`
+        if dst == "pc" and "sp" in mem_expr.lower():
+            return sp_delta
         addr_regs = extract_armv7_regs(mem_expr)
         tainted_addr = [r for r in addr_regs if r in sec]
         if tainted_addr and record_violations:
             violations.append(Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-dependent load address ({tainted_addr})", tainted_addr))
         if cond is not None and "FLAGS" in sec and record_violations:
             violations.append(Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-predicated conditional load {m}", ["FLAGS"]))
-        slot = _mem_slot_key(mem_expr, "armv7")
-        loaded_sec = (slot in sec if slot else False) or any(r in ptr_sec for r in addr_regs)
+        slot = _mem_slot_key(mem_expr, "armv7", sp_delta)
+        loaded_sec = (bool(slot) and (slot in sec or _slot_in_ranges(slot, sranges))) or any(r in ptr_sec for r in addr_regs)
         loaded_ptr = (slot in ptr_sec if slot else False) and not loaded_sec
         if dst:
             if loaded_sec:
@@ -1257,20 +1518,32 @@ def _step_armv7(
             else:
                 sec.discard(dst)
                 ptr_sec.discard(dst)
-        return
+            if slot and slot in amap:
+                amap[dst] = amap[slot]
+            else:
+                amap.pop(dst, None)
+        return sp_delta
 
     if base in ("str", "strb", "strh", "vstr"):
         if len(ops) < 2:
-            return
+            return sp_delta
         val = norm_armv7_reg(ops[0])
         mem_expr = ",".join(ops[1:])
+        # Pre-indexed stack push `str lr, [sp, #-0x4]!`
+        new_sp = sp_delta
+        if "sp" in mem_expr.lower() and mem_expr.strip().endswith("!"):
+            m_pre = re.search(r"#(-?(?:0x)?[0-9a-f]+)", mem_expr, re.I)
+            if m_pre:
+                delta = int(m_pre.group(1), 0)
+                if delta < 0:
+                    new_sp = sp_delta + (-delta)
         addr_regs = extract_armv7_regs(mem_expr)
         tainted_addr = [r for r in addr_regs if r in sec]
         if tainted_addr and record_violations:
             violations.append(Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-dependent store address ({tainted_addr})", tainted_addr))
         if cond is not None and "FLAGS" in sec and record_violations:
             violations.append(Violation("CT-MEM", ins.raw, m, ins.address, f"Secret-predicated conditional store {m}", ["FLAGS"]))
-        slot = _mem_slot_key(mem_expr, "armv7")
+        slot = _mem_slot_key(mem_expr, "armv7", new_sp)
         if slot:
             if val in sec:
                 if record_violations:
@@ -1283,15 +1556,48 @@ def _step_armv7(
             else:
                 sec.discard(slot)
                 ptr_sec.discard(slot)
-        return
+            if val and val in amap:
+                amap[slot] = amap[val]
+            else:
+                amap.pop(slot, None)
+        return new_sp
 
     # Predicated data-processing move/ALU (e.g. moveq, addne)
     if not ops:
-        return
+        return sp_delta
     dst = norm_armv7_reg(ops[0])
     srcs = [r for op in ops[1:] for r in extract_armv7_regs(op)]
     if cond is not None and record_violations:
         counters["ct_select_count"] += 1
+
+    # Track stack pointer address derivations: `mov r0, sp`, `add r0, sp, #12`, `sub r0, fp, #16`
+    if cond is None and dst and base in ("mov", "add", "sub"):
+        src0 = norm_armv7_reg(ops[1]) if len(ops) >= 2 else None
+        if base == "mov" and src0 == "sp":
+            addr = ("sp", -sp_delta)
+            amap[dst] = addr
+            if _addr_in_ranges(addr, sranges):
+                ptr_sec.add(dst)
+                sec.discard(dst)
+                return sp_delta
+        elif base in ("add", "sub") and src0 in ("sp", "r11", "fp") and len(ops) == 3:
+            m_imm = re.fullmatch(r"#?(-?(?:0x)?[0-9a-f]+)", ops[2].strip(), re.I)
+            if m_imm:
+                imm = int(m_imm.group(1), 0)
+                signed = imm if base == "add" else -imm
+                if src0 == "sp":
+                    addr = ("sp", signed - sp_delta)
+                else:
+                    addr = ("fp", signed)
+                amap[dst] = addr
+                if _addr_in_ranges(addr, sranges):
+                    ptr_sec.add(dst)
+                    sec.discard(dst)
+                    return sp_delta
+        elif base == "mov" and src0 and src0 in amap:
+            amap[dst] = amap[src0]
+        else:
+            amap.pop(dst, None)
 
     # Self-eor / self-sub zeroes register when unpredicated
     if cond is None and base in ("eor", "eors", "sub", "subs") and len(ops) == 3:
@@ -1301,14 +1607,13 @@ def _step_armv7(
                 ptr_sec.discard(dst)
             if base.endswith("s"):
                 sec.discard("FLAGS")
-            return
+            return sp_delta
 
     src_sec = any(r in sec for r in srcs) or (cond is not None and "FLAGS" in sec)
     src_ptr = any(r in ptr_sec for r in srcs) and not src_sec
 
     if dst:
         if cond is not None:
-            # Predicated instruction merges old dst with new value
             if src_sec or dst in sec:
                 sec.add(dst)
                 ptr_sec.discard(dst)
@@ -1330,6 +1635,7 @@ def _step_armv7(
             sec.add("FLAGS")
         else:
             sec.discard("FLAGS")
+    return sp_delta
 
 
 def _step_riscv64(
@@ -1515,25 +1821,43 @@ def _step_riscv64(
             ptr_sec.discard(dst)
 
 
-def _extract_direct_call_target(ins: Instruction, arch: str, callee_table: dict[str, tuple[list[Instruction], int]]) -> str | None:
-    """Return normalized callee symbol if instruction calls or tail-calls a symbol in callee_table."""
+_OBJDUMP_ANGLE_SYM_RE = re.compile(r"<([A-Za-z_.$@?][A-Za-z0-9_.$@?]*)>")
+
+
+def _extract_raw_call_symbol(ins: Instruction, arch: str) -> str | None:
+    """Extract called symbol name from either .s assembly operands or objdump <sym> annotations."""
     m = ins.mnemonic
     ops = ins.operands
     if not ops:
         return None
+    is_call_or_jmp = False
     raw_tgt = ""
     if arch == "arm64" and m in ("bl", "b"):
-        raw_tgt = ops[0]
+        is_call_or_jmp, raw_tgt = True, ops[0]
     elif arch == "armv7" and m in ("bl", "blx", "b"):
-        raw_tgt = ops[0]
+        is_call_or_jmp, raw_tgt = True, ops[0]
     elif arch == "riscv64" and m in ("call", "tail", "jal", "j"):
-        raw_tgt = ops[-1]
+        is_call_or_jmp, raw_tgt = True, ops[-1]
     elif arch in ("x86_64", "i586") and m in ("call", "callq", "calll", "jmp", "jmpq", "jmpl"):
         if not ops[0].startswith("*"):
-            raw_tgt = ops[0]
-    if not raw_tgt:
+            is_call_or_jmp, raw_tgt = True, ops[0]
+    if not is_call_or_jmp:
         return None
+    # Prefer objdump `<symbol>` annotation when operand is a hex address (ignore intra-function `<sym+0x...>`)
+    m_ang = _OBJDUMP_ANGLE_SYM_RE.search(ins.raw)
+    if m_ang and "+" not in m_ang.group(1):
+        return m_ang.group(1).split("@", 1)[0]
     cand = raw_tgt.strip().split("@", 1)[0]
+    if cand.startswith("0x") or cand.isdigit():
+        return None
+    return cand
+
+
+def _extract_direct_call_target(ins: Instruction, arch: str, callee_table: dict[str, tuple[list[Instruction], int]]) -> str | None:
+    """Return normalized callee symbol if instruction calls or tail-calls a symbol in callee_table."""
+    cand = _extract_raw_call_symbol(ins, arch)
+    if not cand:
+        return None
     if cand in callee_table:
         return cand
     stripped = cand[1:] if (cand.startswith("_") and arch in ("arm64", "x86_64")) else cand
@@ -1554,6 +1878,45 @@ def _abi_arg_regs(arch: str) -> tuple[list[str], str]:
     return [], "rax"
 
 
+def _seed_taint_source_call(
+    callee_name: str,
+    arch: str,
+    esp_d: int,
+    sec: set[str],
+    ptr_sec: set[str],
+    amap: dict[str, tuple[str, int]],
+    sranges: set[tuple[str, int, int]],
+) -> None:
+    """Seed secret stack/global buffer range when calling a taint-source API (e.g. RAND_bytes, high_input_N)."""
+    if arch == "i586":
+        arg0_key = f"stack:rsp:{-esp_d}"
+    elif arch == "x86_64":
+        arg0_key = "rdi"
+    elif arch in ("arm64", "armv7"):
+        arg0_key = "r0"
+    else:
+        arg0_key = "x10"
+    addr = amap.get(arg0_key)
+    if addr is None:
+        # Also mark return register secret for scalar secret sources
+        _, ret_r = _abi_arg_regs(arch)
+        sec.add(ret_r)
+        return
+    base, off = addr
+    # Infer exact byte length from suffix (e.g. high_input_12 -> 12), default 64 bytes
+    m_len = re.search(r"_(\d+)$", callee_name)
+    nbytes = int(m_len.group(1)) if m_len else 64
+    sranges.add((base, off, off + max(1, nbytes)))
+    if base == "global":
+        sec.add(f"global:{off}")
+    else:
+        sec.add(f"stack:{base}:{off}")
+    # Any register currently pointing into this range becomes ptr_sec
+    for k, a in amap.items():
+        if _addr_in_ranges(a, sranges):
+            ptr_sec.add(k)
+
+
 def analyze_function(
     symbol: str,
     insns: list[Instruction],
@@ -1564,7 +1927,7 @@ def analyze_function(
     callee_table: dict[str, tuple[list[Instruction], int]] | None = None,
     _call_stack: frozenset[str] = frozenset(),
 ) -> AnalysisResult:
-    """Run fixpoint CFG secret-taint analysis (with inter-procedural call-graph propagation)."""
+    """Run fixpoint CFG secret-taint analysis (with inter-procedural call-graph & taint-source seeding)."""
     blocks, succs = _build_cfg(insns, arch)
     if not blocks:
         return AnalysisResult(symbol, arch, 0, 0, 0, 0, 0, [], inline_asm_barriers, 0)
@@ -1574,24 +1937,37 @@ def analyze_function(
     in_sec: list[set[str]] = [set() for _ in range(n_bb)]
     in_ptr: list[set[str]] = [set() for _ in range(n_bb)]
     in_esp: list[int | None] = [None for _ in range(n_bb)]
+    in_amap: list[dict[str, tuple[str, int]]] = [{} for _ in range(n_bb)]
+    in_ranges: list[set[tuple[str, int, int]]] = [set() for _ in range(n_bb)]
+    in_fmap: list[dict[str, set[int]]] = [{} for _ in range(n_bb)]
     in_sec[0] = set(init_sec)
     in_ptr[0] = set(init_ptr)
     in_esp[0] = 0
+    abi_regs, ret_reg = _abi_arg_regs(arch)
+    for arg_i, byte_off in spec.secret_field_derefs:
+        if arch == "i586":
+            in_fmap[0].setdefault(f"stack:rsp:{4 + 4 * arg_i}", set()).add(byte_off)
+            in_fmap[0].setdefault(f"stack:rbp:{8 + 4 * arg_i}", set()).add(byte_off)
+        elif arg_i < len(abi_regs):
+            in_fmap[0].setdefault(abi_regs[arg_i], set()).add(byte_off)
 
     worklist = list(range(n_bb))
     in_queue = set(worklist)
     max_iters = max(200, n_bb * 40)
     iters = 0
     interproc_cache: dict[tuple[str, frozenset[int], frozenset[int]], AnalysisResult] = {}
-    abi_regs, ret_reg = _abi_arg_regs(arch)
+    taint_prefixes = tuple(p.lower() for p in spec.taint_source_prefixes)
 
-    def exec_block(bi: int, record: bool, violations: list[Violation], counters: dict[str, int]) -> tuple[set[str], set[str], int]:
+    def exec_block(
+        bi: int, record: bool, violations: list[Violation], counters: dict[str, int]
+    ) -> tuple[set[str], set[str], int, dict[str, tuple[str, int]], set[tuple[str, int, int]], dict[str, set[int]]]:
         s = set(in_sec[bi])
         p = set(in_ptr[bi])
         esp_d = in_esp[bi] if in_esp[bi] is not None else 0
+        amap = dict(in_amap[bi])
+        sranges = set(in_ranges[bi])
+        fmap = {k: set(v) for k, v in in_fmap[bi].items()}
         blk = blocks[bi]
-        # On ARMv7, a predicated op immediately before a matching conditional return
-        # (e.g. `andeq r0, r12, #1; bxeq lr`) only executes on the exit edge, not fall-through.
         exit_cond: str | None = None
         if arch == "armv7" and blk:
             lb, lc = _armv7_split_cond(blk[-1].mnemonic)
@@ -1601,13 +1977,13 @@ def analyze_function(
         for idx_i, ins in enumerate(blk):
             before_v = len(violations)
             if arch == "arm64":
-                _step_arm64(ins, s, p, record, violations, counters)
+                _step_arm64(ins, s, p, record, violations, counters, fmap)
             elif arch == "armv7":
                 if exit_cond is not None and idx_i < len(blk) - 1:
                     _, ic = _armv7_split_cond(ins.mnemonic)
                     if ic == exit_cond:
                         s_tmp, p_tmp = set(s), set(p)
-                        _step_armv7(ins, s_tmp, p_tmp, record, violations, counters)
+                        _step_armv7(ins, s_tmp, p_tmp, record, violations, counters, esp_d, dict(amap), set(sranges))
                         for v_new in violations[before_v:]:
                             if not v_new.source_file:
                                 v_new.source_file = ins.source_file
@@ -1616,22 +1992,45 @@ def analyze_function(
                             if not v_new.remediation:
                                 v_new.remediation = remediation_for_violation(v_new.kind, arch, v_new.mnemonic)
                         continue
-                _step_armv7(ins, s, p, record, violations, counters)
+                esp_d = _step_armv7(ins, s, p, record, violations, counters, esp_d, amap, sranges)
             elif arch == "riscv64":
                 _step_riscv64(ins, s, p, record, violations, counters)
             else:
-                esp_d = _step_x86(ins, arch, s, p, record, violations, counters, esp_d)
+                esp_d = _step_x86(ins, arch, s, p, record, violations, counters, esp_d, amap, sranges, fmap)
+
+            # Taint-source call seeding (e.g. RAND_bytes, getrandom, high_input_N)
+            raw_callee = _extract_raw_call_symbol(ins, arch)
+            if raw_callee and taint_prefixes:
+                clean_rc = raw_callee.lstrip("_").lower()
+                if any(clean_rc.startswith(tp) for tp in taint_prefixes):
+                    _seed_taint_source_call(clean_rc, arch, esp_d, s, p, amap, sranges)
+                    raw_callee = None
 
             # Inter-procedural call-graph resolution for internal calls & tail-calls
-            if callee_table:
+            if callee_table and raw_callee:
                 callee = _extract_direct_call_target(ins, arch, callee_table)
                 if callee and callee not in _call_stack and callee != symbol.split("[", 1)[0]:
                     if arch == "i586":
-                        c_sec = frozenset(k for k in range(4) if f"stack:rsp:{4 * k - esp_d}" in s)
-                        c_ptr = frozenset(k for k in range(4) if f"stack:rsp:{4 * k - esp_d}" in p)
+                        c_sec = frozenset(
+                            k for k in range(4)
+                            if (f"stack:rsp:{4 * k - esp_d}" in s or _slot_in_ranges(f"stack:rsp:{4 * k - esp_d}", sranges))
+                        )
+                        c_ptr = frozenset(
+                            k for k in range(4)
+                            if (
+                                f"stack:rsp:{4 * k - esp_d}" in p
+                                or (
+                                    f"stack:rsp:{4 * k - esp_d}" in amap
+                                    and _addr_in_ranges(amap[f"stack:rsp:{4 * k - esp_d}"], sranges)
+                                )
+                            )
+                        )
                     else:
                         c_sec = frozenset(k for k, reg in enumerate(abi_regs) if reg in s)
-                        c_ptr = frozenset(k for k, reg in enumerate(abi_regs) if reg in p)
+                        c_ptr = frozenset(
+                            k for k, reg in enumerate(abi_regs)
+                            if (reg in p or (reg in amap and _addr_in_ranges(amap[reg], sranges)))
+                        )
                     if c_sec or c_ptr:
                         cache_key = (callee, c_sec, c_ptr)
                         if cache_key not in interproc_cache:
@@ -1646,9 +2045,15 @@ def analyze_function(
                                 _call_stack=_call_stack | {symbol.split("[", 1)[0]},
                             )
                         sub_res = interproc_cache[cache_key]
-                        # Return value from secret-dependent callee is conservatively secret
-                        s.add(ret_reg)
-                        p.discard(ret_reg)
+                        if sub_res.return_is_secret:
+                            s.add(ret_reg)
+                            p.discard(ret_reg)
+                        elif sub_res.return_is_ptr_secret:
+                            p.add(ret_reg)
+                            s.discard(ret_reg)
+                        else:
+                            s.discard(ret_reg)
+                            p.discard(ret_reg)
                         if record and sub_res.violations:
                             existing = {(v.kind, v.instruction, v.address) for v in violations}
                             for sv in sub_res.violations:
@@ -1678,7 +2083,7 @@ def analyze_function(
                         v_new.source_col = ins.source_col
                     if not v_new.remediation:
                         v_new.remediation = remediation_for_violation(v_new.kind, arch, v_new.mnemonic)
-        return s, p, esp_d
+        return s, p, esp_d, amap, sranges, fmap
 
     dummy_v: list[Violation] = []
     dummy_c = {"ct_select_count": 0, "branch_total": 0, "div_total": 0, "stack_spills": 0}
@@ -1686,26 +2091,40 @@ def analyze_function(
         iters += 1
         bi = worklist.pop(0)
         in_queue.discard(bi)
-        out_s, out_p, out_esp = exec_block(bi, False, dummy_v, dummy_c)
+        out_s, out_p, out_esp, out_amap, out_ranges, out_fmap = exec_block(bi, False, dummy_v, dummy_c)
         for sb in succs[bi]:
             changed = False
             if in_esp[sb] is None:
                 in_esp[sb] = out_esp
                 changed = True
-            old_len = len(in_sec[sb]) + len(in_ptr[sb])
+            old_len = len(in_sec[sb]) + len(in_ptr[sb]) + len(in_ranges[sb]) + len(in_amap[sb]) + sum(len(v) for v in in_fmap[sb].values())
             in_sec[sb].update(out_s)
             in_ptr[sb].update(out_p - in_sec[sb])
-            if len(in_sec[sb]) + len(in_ptr[sb]) > old_len:
+            in_ranges[sb].update(out_ranges)
+            for k, v in out_amap.items():
+                if k not in in_amap[sb]:
+                    in_amap[sb][k] = v
+            for k, v in out_fmap.items():
+                in_fmap[sb].setdefault(k, set()).update(v)
+            new_len = len(in_sec[sb]) + len(in_ptr[sb]) + len(in_ranges[sb]) + len(in_amap[sb]) + sum(len(v) for v in in_fmap[sb].values())
+            if new_len > old_len:
                 changed = True
             if changed and sb not in in_queue:
                 worklist.append(sb)
                 in_queue.add(sb)
 
-    # Final pass at fixpoint: record every deterministic violation once.
+    # Final pass at fixpoint: record every deterministic violation once and compute return taint.
     violations: list[Violation] = []
     counters = {"ct_select_count": 0, "branch_total": 0, "div_total": 0, "stack_spills": 0}
+    ret_is_sec = False
+    ret_is_ptr = False
     for bi in range(n_bb):
-        exec_block(bi, True, violations, counters)
+        out_s, out_p, _, _, _, _ = exec_block(bi, True, violations, counters)
+        if not succs[bi]:
+            if ret_reg in out_s:
+                ret_is_sec = True
+            if ret_reg in out_p:
+                ret_is_ptr = True
 
     return AnalysisResult(
         symbol=symbol,
@@ -1718,6 +2137,8 @@ def analyze_function(
         violations=violations,
         inline_asm_barriers=inline_asm_barriers,
         stack_spills=counters["stack_spills"],
+        return_is_secret=ret_is_sec,
+        return_is_ptr_secret=ret_is_ptr,
     )
 
 
@@ -1829,24 +2250,79 @@ def compile_to_asm(
     return res.stdout
 
 
+_SKIP_CALLEE_PREFIXES = (
+    "__libc_", "_start", "__stack_chk", "__x86.get_pc_thunk", "__aeabi_",
+    "high_input_", "low_input_", "malloc", "calloc", "realloc", "free",
+    "printf", "fprintf", "puts", "abort", "exit", "_exit", "memset", "memcpy", "memmove",
+)
+
+
+def _disassemble_symbols(binary_path: Path, symbols: list[str], arch: str) -> dict[str, list[Instruction]]:
+    """Disassemble one or more symbols via a single fast objdump invocation."""
+    if not symbols:
+        return {}
+    sym_csv = ",".join(symbols)
+    cmd = ["objdump", "-d", f"--disassemble-symbols={sym_csv}", str(binary_path)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        # GNU binutils objdump takes one --disassemble=<sym> per symbol
+        out_chunks: list[str] = []
+        for s in symbols:
+            r2 = subprocess.run(["objdump", "-d", f"--disassemble={s}", str(binary_path)], capture_output=True, text=True)
+            if r2.returncode == 0:
+                out_chunks.append(r2.stdout)
+        return parse_functions_from_objdump("\n".join(out_chunks), arch)
+    return parse_functions_from_objdump(res.stdout, arch)
+
+
 def scan_binary_symbol(
     binary_path: Path,
     symbol: str,
     arch: str,
     spec: SecretSpec,
+    *,
+    interproc: bool = True,
+    max_call_depth: int = 3,
 ) -> AnalysisResult:
     resolved_arch = detect_binary_arch(binary_path) if arch == "auto" else arch
     if not resolved_arch:
         resolved_arch = "arm64"
-    cmd = ["objdump", "-d", f"--disassemble-symbols={symbol}", str(binary_path)]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        # GNU binutils objdump uses --disassemble=<sym>
-        cmd = ["objdump", "-d", f"--disassemble={symbol}", str(binary_path)]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    funcs = parse_functions_from_objdump(res.stdout, resolved_arch)
+    funcs = _disassemble_symbols(binary_path, [symbol], resolved_arch)
     insns = funcs.get(symbol, [])
-    return analyze_function(symbol, insns, resolved_arch, spec)
+    if not insns:
+        return analyze_function(symbol, [], resolved_arch, spec)
+
+    callee_table: dict[str, tuple[list[Instruction], int]] | None = None
+    if interproc:
+        visited: set[str] = {symbol}
+        frontier: list[Instruction] = list(insns)
+        all_funcs: dict[str, list[Instruction]] = {symbol: insns}
+        taint_prefs = tuple(p.lower() for p in spec.taint_source_prefixes)
+        for _ in range(max_call_depth):
+            next_syms: list[str] = []
+            for ins in frontier:
+                csym = _extract_raw_call_symbol(ins, resolved_arch)
+                if not csym or csym in visited:
+                    continue
+                low = csym.lstrip("_").lower()
+                if low.startswith(_SKIP_CALLEE_PREFIXES) or any(low.startswith(tp) for tp in taint_prefs):
+                    continue
+                visited.add(csym)
+                next_syms.append(csym)
+            if not next_syms:
+                break
+            batch = _disassemble_symbols(binary_path, next_syms[:16], resolved_arch)
+            frontier = []
+            for k, v in batch.items():
+                if v:
+                    all_funcs[k] = v
+                    frontier.extend(v)
+            if not frontier:
+                break
+        if len(all_funcs) > 1:
+            callee_table = {k: (v, 0) for k, v in all_funcs.items()}
+
+    return analyze_function(symbol, insns, resolved_arch, spec, callee_table=callee_table)
 
 
 _AUTO_PQC_INCLUDE_RE = re.compile(

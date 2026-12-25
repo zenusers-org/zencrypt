@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zencrypt"
-version = "0.4.0"
+version = "0.5.0"
 description = "Deterministic post-quantum cryptography verifier: multi-ISA binary constant-time auditing, live TLS IW10 wire probing, and CycloneDX 1.7 CBOM generation."
 readme = "README.md"
 license = {text = "Apache-2.0"}

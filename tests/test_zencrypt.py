@@ -342,6 +342,77 @@ class TestV040InterprocDiffInit(unittest.TestCase):
             self.assertIn("mlkem_csubq_demo", toml_txt)
             self.assertTrue((d / ".github" / "workflows" / "zencrypt.yml").exists())
 
+    def test_struct_field_secret_tracking_separates_public_length_from_secret_data(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "record.c"
+            src.write_text(
+                "#include <stdint.h>\n"
+                "typedef struct { unsigned int length; uint8_t *data; } Rec;\n"
+                "int ct_check(const Rec *r) {\n"
+                "    if (r->length < 16u) return 0;\n"
+                "    uint32_t pad = r->data[r->length - 1u];\n"
+                "    return (int)(pad ^ 0x5Au);\n"
+                "}\n"
+                "int leaky_check(const Rec *r) {\n"
+                "    if (r->length < 16u) return 0;\n"
+                "    uint32_t pad = r->data[r->length - 1u];\n"
+                "    return (int)r->data[pad & 15u];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            spec = SecretSpec(secret_field_derefs=frozenset({(0, 8)}))
+            for arch in ("arm64", "x86_64"):
+                asm = compile_to_asm(src, arch, "-O2")
+                funcs = parse_functions_from_asm(asm, arch)
+                r_ok = analyze_function("ct_check", funcs["ct_check"][0], arch, spec)
+                self.assertTrue(r_ok.is_constant_time, f"Expected public r->length branch clean on {arch}: {r_ok.violations}")
+                r_bad = analyze_function("leaky_check", funcs["leaky_check"][0], arch, spec)
+                self.assertFalse(r_bad.is_constant_time, f"Expected secret r->data branch caught on {arch}")
+
+    def test_armv7_ldm_does_not_taint_base_pointer_and_taint_source_seeding(self) -> None:
+        armv7_asm = """
+.text
+.globl ldm_ct
+ldm_ct:
+    ldm r0, {r2, r3}
+    eor r2, r2, r3
+    ldr r1, [r0, #8]
+    eor r0, r2, r1
+    bx lr
+"""
+        funcs = parse_functions_from_asm(armv7_asm, "armv7")
+        res = analyze_function("ldm_ct", funcs["ldm_ct"][0], "armv7", SecretSpec(secret_deref_args=frozenset({0})))
+        self.assertTrue(res.is_constant_time, f"ldm must not taint base pointer r0: {res.violations}")
+
+        x86_src_asm = """
+.text
+.globl entry_taint_source
+entry_taint_source:
+    subl $16, %esp
+    leal 8(%esp), %eax
+    movl %eax, (%esp)
+    calll RAND_bytes
+    movl 8(%esp), %ecx
+    testl %ecx, %ecx
+    je .L0
+    movl $1, %eax
+    addl $16, %esp
+    retl
+.L0:
+    xorl %eax, %eax
+    addl $16, %esp
+    retl
+"""
+        f2 = parse_functions_from_asm(x86_src_asm, "i586")
+        r2 = analyze_function(
+            "entry_taint_source",
+            f2["entry_taint_source"][0],
+            "i586",
+            SecretSpec(taint_source_prefixes=frozenset({"rand_bytes"})),
+        )
+        self.assertFalse(r2.is_constant_time, "Expected taint-source seeding from RAND_bytes to catch secret je")
+        self.assertEqual(r2.violations[0].kind, "CT-BRANCH")
+
 
 if __name__ == "__main__":
     unittest.main()

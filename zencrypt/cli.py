@@ -37,6 +37,16 @@ def _parse_int_set(csv_str: str) -> frozenset[int]:
     return frozenset(int(x.strip()) for x in csv_str.split(",") if x.strip())
 
 
+def _parse_field_set(csv_str: str) -> frozenset[tuple[int, int]]:
+    out: set[tuple[int, int]] = set()
+    for tok in csv_str.split(","):
+        tok = tok.strip()
+        if ":" in tok:
+            a, off = tok.split(":", 1)
+            out.add((int(a.strip()), int(off.strip(), 0)))
+    return frozenset(out)
+
+
 def _load_hosts(cli_hosts: list[str], hosts_file: str) -> list[str]:
     eps = [h.strip() for h in cli_hosts if h.strip()]
     if hosts_file:
@@ -144,7 +154,9 @@ def cmd_ct(args: argparse.Namespace) -> int:
         if not t_path.exists():
             print(f"zencrypt ct: file not found: {t_path}", file=sys.stderr)
             return 2
-        spec = SecretSpec(_parse_int_set(args.secret_args), _parse_int_set(args.secret_derefs))
+        taint_srcs = frozenset(x.strip() for x in args.taint_sources.split(",") if x.strip())
+        sec_fields = _parse_field_set(args.secret_fields)
+        spec = SecretSpec(_parse_int_set(args.secret_args), _parse_int_set(args.secret_derefs), taint_srcs, sec_fields)
         archs = [a.strip() for a in args.arch.split(",") if a.strip()]
         if archs == ["auto"]:
             archs = ["arm64"] if t_path.suffix in (".c", ".cc", ".cpp") else [detect_binary_arch(t_path) or "arm64"]
@@ -447,6 +459,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ct.add_argument("-D", "--define", action="append", help="Preprocessor macro definition")
     p_ct.add_argument("--secret-args", default="", help="0-indexed secret scalar parameter indices")
     p_ct.add_argument("--secret-derefs", default="", help="0-indexed secret pointer-deref parameter indices")
+    p_ct.add_argument("--secret-fields", default="", help="Struct pointer-to-secret fields as arg:offset (e.g. 1:8)")
+    p_ct.add_argument("--taint-sources", default="", help="Comma-separated secret-producing function prefixes (e.g. RAND_bytes,getrandom)")
     p_ct.add_argument("--sarif", default="", help="Write OASIS SARIF 2.1.0 report with DWARF line attribution")
     p_ct.add_argument("--out", default="", help="Write JSON results to file")
     p_ct.add_argument("--json", action="store_true", help="Print JSON to stdout")
