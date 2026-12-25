@@ -293,7 +293,7 @@ def parse_functions_from_asm(asm_text: str, arch: str) -> dict[str, tuple[list[I
         cur_barriers = 0
 
     for raw_line in asm_text.splitlines():
-        if ("InlineAsm Start" in raw_line or raw_line.strip() == "#APP") and cur_func:
+        if ("InlineAsm Start" in raw_line or raw_line.strip() in ("#APP", "//APP", "@APP")) and cur_func:
             cur_barriers += 1
             continue
         stripped_raw = raw_line.strip()
